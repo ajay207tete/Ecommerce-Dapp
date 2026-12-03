@@ -18,6 +18,7 @@ import Checkout from './pages/Checkout';
 import Dashboard from './pages/Dashboard';
 import RewardCenter from './pages/RewardCenter';
 import NFTGallery from './pages/NFTGallery';
+import Defi from './pages/Defi';
 import AdminPanel from './pages/AdminPanel';
 import Login from './pages/Login';
 import Register from './pages/Register';
@@ -94,6 +95,7 @@ function App() {
                   <Route path="/dashboard" element={<Dashboard />} />
                   <Route path="/rewards" element={<RewardCenter />} />
                   <Route path="/nfts" element={<NFTGallery />} />
+                  <Route path="/defi" element={<Defi />} />
                   <Route path="/admin" element={<AdminPanel />} />
                   <Route path="/login" element={<Login />} />
                   <Route path="/register" element={<Register />} />
