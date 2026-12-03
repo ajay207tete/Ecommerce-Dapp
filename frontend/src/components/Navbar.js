@@ -3,7 +3,7 @@ import { TonConnectButton, useTonAddress, useTonConnectUI } from '@tonconnect/ui
 import { useAuth } from '../contexts/AuthContext';
 import { useCart } from '../contexts/CartContext';
 import { Button } from './ui/button';
-import { ShoppingCart, User, LogOut, LayoutDashboard, Gift, Wallet, Trophy, Package } from 'lucide-react';
+import { ShoppingCart, User, LogOut, LayoutDashboard, Gift, Wallet, Trophy, Package,Gem} from 'lucide-react';
 import {
   DropdownMenu,
   DropdownMenuContent,
@@ -85,6 +85,10 @@ const Navbar = () => {
                   <DropdownMenuItem className={itemClass} onClick={() => navigate('/nfts')}>
                     <Gift className="mr-2 h-4 w-4" />
                     My NFTs
+                  </DropdownMenuItem>
+                  <DropdownMenuItem className={itemClass} onClick={() => navigate('/Defi')}>
+                    <Gem className="mr-2 h-4 w-4" />
+                    Defi
                   </DropdownMenuItem>
 
                   {user.role === 'admin' && (
