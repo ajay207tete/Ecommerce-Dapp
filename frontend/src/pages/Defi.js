@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
-import { useTonConnectUI } from '@tonconnect/ui-react';
+import { useTonConnectUI, useTonWallet, useIsConnectionRestored } from '@tonconnect/ui-react';
 import OmnistonWidgetLoader from '@ston-fi/omniston-widget-loader';
 import { Tonstakers } from 'tonstakers-sdk';
 import { toast } from 'sonner';
@@ -76,8 +76,12 @@ const EMPTY = { apy: null, available: 0, staked: 0, rate: null, withdrawals: [] 
 
 function StakePanel() {
   const [tonConnectUI] = useTonConnectUI();
+  const wallet = useTonWallet(); // the wallet connected to THRUSTER
+  const restored = useIsConnectionRestored(); // true once TonConnect has finished restoring the saved wallet
   const tsRef = useRef(null);
   const [ready, setReady] = useState(false);
+  const [slow, setSlow] = useState(false);
+  const [attempt, setAttempt] = useState(0);
   const [err, setErr] = useState('');
   const [mode, setMode] = useState('stake'); // 'stake' or 'unstake'
   const [kind, setKind] = useState('standard'); // 'standard', 'instant' or 'best'
@@ -109,10 +113,38 @@ function StakePanel() {
   }, []);
 
   useEffect(() => {
+    // wait until TonConnect has finished restoring the saved wallet
+    if (!restored) return undefined;
+
+    setReady(false);
+    setSlow(false);
+
     let ts;
     try {
+      // The Tonstakers SDK only learns about a wallet from connection events.
+      // If the wallet connected before this panel opened, no event would ever arrive,
+      // so we replay the current wallet to the SDK as soon as it subscribes.
+      const connector = new Proxy(tonConnectUI, {
+        get(target, prop) {
+          if (prop === 'onStatusChange') {
+            return (callback, ...rest) => {
+              if (target.wallet) {
+                try {
+                  callback(target.wallet);
+                } catch (e) {
+                  console.error(e);
+                }
+              }
+              return target.onStatusChange(callback, ...rest);
+            };
+          }
+          const value = target[prop];
+          return typeof value === 'function' ? value.bind(target) : value;
+        },
+      });
+
       ts = new Tonstakers({
-        connector: tonConnectUI,
+        connector,
         ...(TONSTAKERS_PARTNER_CODE ? { partnerCode: TONSTAKERS_PARTNER_CODE } : {}),
       });
     } catch (e) {
@@ -124,6 +156,7 @@ function StakePanel() {
 
     const onInit = () => {
       setReady(true);
+      setSlow(false);
       refresh();
     };
     const onDeinit = () => {
@@ -135,13 +168,16 @@ function StakePanel() {
     ts.addEventListener('deinitialized', onDeinit);
     if (ts.ready) onInit();
 
+    const timer = setTimeout(() => setSlow(true), 12000);
+
     return () => {
+      clearTimeout(timer);
       if (ts.removeEventListener) {
         ts.removeEventListener('initialized', onInit);
         ts.removeEventListener('deinitialized', onDeinit);
       }
     };
-  }, [tonConnectUI, refresh]);
+  }, [tonConnectUI, restored, attempt, refresh]);
 
   const limit = mode === 'stake' ? fromNanoNum(info.available) : fromNanoNum(info.staked);
 
@@ -149,7 +185,7 @@ function StakePanel() {
     const ts = tsRef.current;
     const value = parseFloat(amount);
     if (!ts || !ready) {
-      toast.error('Connect your wallet first');
+      toast.error('Staking is still loading. Please wait a moment.');
       return;
     }
     if (!(value > 0)) {
@@ -220,10 +256,30 @@ function StakePanel() {
           </div>
         </div>
 
-        {!ready ? (
+        {!restored ? (
+          <div className="text-white/60 text-sm">Checking your wallet...</div>
+        ) : !wallet ? (
           <button type="button" className="cp-btn w-full text-center" onClick={() => tonConnectUI.openModal()}>
             Connect wallet to stake
           </button>
+        ) : !ready ? (
+          <div className="border-l-2 border-[#00f0ff] bg-[#00f0ff]/5 p-4">
+            <div className="text-white/80 text-sm font-mono">Loading your staking info...</div>
+            {slow && (
+              <div className="mt-3">
+                <p className="text-white/60 text-sm mb-3">
+                  This is taking longer than usual. Your wallet is connected, so you can try again.
+                </p>
+                <button
+                  type="button"
+                  className="cp-btn cp-btn-outline !py-2 !px-4 text-sm"
+                  onClick={() => setAttempt((a) => a + 1)}
+                >
+                  Retry
+                </button>
+              </div>
+            )}
+          </div>
         ) : (
           <div>
             <div role="tablist" className="flex border-b border-[#262626] mb-4">
