@@ -1,46 +1,39 @@
-#!/usr/bin/env node
-import { getTonClient, getSender } from '../utils/helpers';
-import { beginCell, Address, toNano } from '@ton/core';
-import { NftCollection } from '../wrappers/NftCollection';
+import { contractAddress, internal, toNano } from '@ton/core';
+import { compile, collectionData, getClient, getMinter, sleep } from './lib';
 
 async function main() {
-  if (process.argv.length < 4) {
-    console.log('Usage:');
-    console.log(
-      'tsx mint.ts <collection_address> <user_wallet> <ipfs_url>'
-    );
-    process.exit(1);
-  }
+  const client = getClient();
+  const { wallet, key } = await getMinter();
+  const opened = client.open(wallet);
 
-  const collectionAddr = Address.parse(process.argv[2]);
-  const userWallet = Address.parse(process.argv[3]);
-  const metadataUrl = process.argv[4];
+  const itemCode = await compile('sbt_item');
+  const collectionCode = await compile('sbt_collection');
 
-  const client = await getTonClient();
-  const { sender } = await getSender();
+  const init = { code: collectionCode, data: collectionData(wallet.address, itemCode) };
+  const address = contractAddress(0, init);
 
-  const collection = client.open(
-    NftCollection.createFromAddress(collectionAddr)
-  );
+  console.log('Minter wallet:    ', wallet.address.toString());
+  console.log('Collection address:', address.toString());
 
-  // ✅ CORRECT METADATA CELL
-  const content = beginCell()
-    .storeUint(0, 8)
-    .storeStringTail(metadataUrl)
-    .endCell();
+  const seqno = await opened.getSeqno();
+  await opened.sendTransfer({
+    seqno,
+    secretKey: key.secretKey,
+    messages: [internal({ to: address, value: toNano('0.2'), init, bounce: false })],
+  });
 
-  await collection.sendMint(
-    client.provider,
-    sender,
-    {
-      value: toNano('0.2'),
-      toAddress: userWallet,
-      content: content
+  console.log('Sent. Waiting for it to be deployed...');
+  for (let i = 0; i < 20; i++) {
+    await sleep(3000);
+    if (await client.isContractDeployed(address)) {
+      console.log('Deployed. Put this in .env as COLLECTION_ADDRESS:', address.toString());
+      return;
     }
-  );
-
-  console.log('✅ NFT minted to:', userWallet.toString());
-  console.log('Metadata:', metadataUrl);
+  }
+  console.log('Not deployed yet. Check the address in an explorer.');
 }
 
-main().catch(console.error);
+main().catch((e) => {
+  console.error(e);
+  process.exit(1);
+});
