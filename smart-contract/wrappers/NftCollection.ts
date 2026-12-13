@@ -9,7 +9,8 @@ import {
 } from '@ton/core';
 
 export type NftMintArgs = {
-  toAddress: Address;
+  itemIndex: bigint;
+  amount: bigint;
   content: Cell;
 };
 
@@ -32,13 +33,14 @@ export class NftCollection implements Contract {
     });
   }
 
-  // ✅ SINGLE MINT FUNCTION
   async sendMint(provider: ContractProvider, via: Sender, args: NftMintArgs, value = 200000000n) {
     await provider.internal(via, {
       value,
       body: beginCell()
-        .storeUint(1, 32) // OP_MINT
-        .storeAddress(args.toAddress)
+        .storeUint(1, 32)
+        .storeUint(0, 64)
+        .storeUint(args.itemIndex, 64)
+        .storeCoins(args.amount)
         .storeRef(args.content)
         .endCell()
     });
@@ -46,12 +48,10 @@ export class NftCollection implements Contract {
 
   async getCollectionData(provider: ContractProvider) {
     const res = await provider.get('get_collection_data', []);
-    const slice = res.stack.readCell().beginParse();
-
     return {
-      mintable: slice.loadInt(1),
-      owner: slice.loadAddress(),
-      nextItemIndex: slice.loadUintBig(64)
+      nextItemIndex: res.stack.readBigNumber(),
+      content: res.stack.readCell(),
+      owner: res.stack.readAddress()
     };
   }
 }
@@ -60,14 +60,15 @@ export type NftCollectionConfig = {
   owner: Address;
   nft_item_code: Cell;
   collection_content: Cell;
+  royalty_params: Cell;
 };
 
 function packData(config: NftCollectionConfig): Cell {
   return beginCell()
     .storeAddress(config.owner)
-    .storeInt(1, 1)
     .storeUint(0, 64)
-    .storeRef(config.nft_item_code)
     .storeRef(config.collection_content)
+    .storeRef(config.nft_item_code)
+    .storeRef(config.royalty_params)
     .endCell();
 }

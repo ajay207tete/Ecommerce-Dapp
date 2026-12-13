@@ -6,8 +6,11 @@
     "build": "tsc",
     "compile": "tsx scripts/compileContracts.ts",
     "deploy": "tsx scripts/deployNftCollection.ts",
+    "deploy:transferable": "tsx scripts/deployNftCollection.ts",
     "deploy:sbt": "tsx scripts/deploySbtCollection.ts",
     "mint": "tsx scripts/mintNft.ts",
+    "mint:product": "tsx scripts/mintNft.ts",
+    "mint:sbt": "tsx scripts/mint.ts",
     "test": "echo \"Error: no test\""
   },
   "devDependencies": {

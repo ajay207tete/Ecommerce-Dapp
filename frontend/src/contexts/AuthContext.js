@@ -11,6 +11,7 @@ export const AuthProvider = ({ children }) => {
   const [user, setUser] = useState(null);
   const [token, setToken] = useState(localStorage.getItem('token'));
   const [loading, setLoading] = useState(true);
+  const [walletProofChallenge, setWalletProofChallenge] = useState(null);
   const walletAddress = useTonAddress();
   const wallet = useTonWallet();
   const [tonConnectUI] = useTonConnectUI();
@@ -45,11 +46,34 @@ export const AuthProvider = ({ children }) => {
   }, [tonConnectUI]);
 
   useEffect(() => {
+    if (!user || !token) return undefined;
+    if (user.wallet_verified && user.wallet_address === walletAddress) return undefined;
+    let active = true;
+    tonConnectUI?.setConnectRequestParameters({ state: 'loading' });
+    axios.post(
+      `${API}/nft/wallet-proof-challenge`,
+      {},
+      { headers: { Authorization: `Bearer ${token}` } }
+    ).then(response => {
+      if (active && tonConnectUI) {
+        setWalletProofChallenge(response.data.payload);
+        tonConnectUI.setConnectRequestParameters({
+          state: 'ready',
+          value: { tonProof: response.data.payload }
+        });
+      }
+    }).catch(error => {
+      console.error('Unable to prepare TON wallet verification:', error);
+    });
+    return () => { active = false; };
+  }, [user?.id, user?.wallet_verified, user?.wallet_address, token, tonConnectUI]);
+
+  useEffect(() => {
     // Update user wallet address when wallet connects
-    if (walletAddress && user && user.wallet_address !== walletAddress) {
+    if (walletAddress && user && (!user.wallet_verified || user.wallet_address !== walletAddress)) {
       updateUserWallet(walletAddress);
     }
-  }, [walletAddress, user]);
+  }, [walletAddress, user?.id, user?.wallet_verified, user?.wallet_address, wallet, token, walletProofChallenge]);
 
   const fetchUser = async () => {
     try {
@@ -67,36 +91,38 @@ export const AuthProvider = ({ children }) => {
 
   const updateUserWallet = async (address) => {
     try {
-      await axios.patch(
-        `${API}/auth/update-wallet`,
-        { wallet_address: address },
+      const tonProof = wallet?.connectItems?.tonProof;
+      const signedProof = tonProof?.proof;
+      if (!signedProof?.signature || !wallet?.account?.publicKey
+          || signedProof.payload !== walletProofChallenge) {
+        toast.error('Reconnect your wallet to approve Thruster wallet verification.');
+        return;
+      }
+      await axios.post(
+        `${API}/nft/verify-wallet`,
+        {
+          wallet_address: address,
+          proof: {
+            ...signedProof,
+            public_key: wallet.account.publicKey
+          }
+        },
         { headers: { Authorization: `Bearer ${token}` } }
       );
-      const tonProof = wallet?.connectItems?.tonProof;
-      if (tonProof) {
-        await axios.post(
-          `${API}/nft/verify-wallet`,
-          {
-            wallet_address: address,
-            proof: {
-              ...tonProof,
-              public_key: wallet.account?.publicKey
-            }
-          },
-          { headers: { Authorization: `Bearer ${token}` } }
-        );
+      setUser(prev => ({ ...prev, wallet_address: address, wallet_verified: true }));
+      try {
         await axios.post(
           `${API}/nft/mint-genesis`,
           {},
           { headers: { Authorization: `Bearer ${token}` } }
-        ).catch(error => {
-          console.error('Genesis mint could not be submitted:', error.response?.data || error);
-        });
+        );
+      } catch (error) {
+        console.error('Genesis mint could not be submitted:', error.response?.data || error);
       }
-      setUser(prev => ({ ...prev, wallet_address: address }));
       toast.success('Wallet linked to your account!');
     } catch (error) {
       console.error('Failed to update wallet:', error);
+      toast.error(error.response?.data?.detail || 'Wallet verification failed.');
     }
   };
 
@@ -105,6 +131,7 @@ export const AuthProvider = ({ children }) => {
       const response = await axios.post(`${API}/auth/login`, { email, password });
       setToken(response.data.token);
       setUser(response.data.user);
+      setLoading(false);
       localStorage.setItem('token', response.data.token);
       return { success: true };
     } catch (error) {
@@ -121,10 +148,27 @@ export const AuthProvider = ({ children }) => {
       });
       setToken(response.data.token);
       setUser(response.data.user);
+      setLoading(false);
       localStorage.setItem('token', response.data.token);
       return { success: true };
     } catch (error) {
       return { success: false, error: error.response?.data?.detail || 'Registration failed' };
+    }
+  };
+
+  const googleLogin = async (credential) => {
+    try {
+      const response = await axios.post(`${API}/auth/google`, { credential });
+      setToken(response.data.token);
+      setUser(response.data.user);
+      setLoading(false);
+      localStorage.setItem('token', response.data.token);
+      return { success: true };
+    } catch (error) {
+      return {
+        success: false,
+        error: error.response?.data?.detail || 'Google sign-in failed'
+      };
     }
   };
 
@@ -138,7 +182,7 @@ export const AuthProvider = ({ children }) => {
   };
 
   return (
-    <AuthContext.Provider value={{ user, token, login, register, logout, loading, walletAddress, wallet, tonConnectUI }}>
+    <AuthContext.Provider value={{ user, token, login, register, googleLogin, logout, loading, walletAddress, wallet, tonConnectUI }}>
       {children}
     </AuthContext.Provider>
   );

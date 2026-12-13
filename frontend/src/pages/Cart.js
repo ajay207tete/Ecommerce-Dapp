@@ -13,8 +13,17 @@ const Cart = () => {
     cartItems,
     removeFromCart,
     updateQuantity,
-    total
+    total,
+    loading
   } = useCart();
+
+  if (loading) {
+    return (
+      <div className="min-h-screen pt-24 md:pt-32 pb-12 px-4" data-testid="cart-page">
+        <p className="text-center text-white/60 font-mono">Loading your cart...</p>
+      </div>
+    );
+  }
 
   // EMPTY CART
   if (cartItems.length === 0) {
@@ -69,7 +78,7 @@ const Cart = () => {
           {cartItems.map((item, i) => (
 
             <div
-              key={item.item_id}
+              key={`${item.item_id}-${item.size || ''}-${item.color || ''}`}
               className="cut bg-[#0d0d0d] border-l-[3px] p-5 sm:p-6"
               style={{ borderLeftColor: accents[i % 3] }}
               data-testid={`cart-item-${item.item_id}`}

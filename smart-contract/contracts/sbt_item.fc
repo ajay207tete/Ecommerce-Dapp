@@ -10,7 +10,6 @@ const int op::ownership_proof = 0x0524c7ae;
 const int op::owner_info = 0x0dd607e3;
 const int op::prove_ownership = 0x04ded148;
 const int op::request_owner = 0xd0c3bfea;
-const int op::destroy = 0x1f04537a;
 const int op::revoke = 0x6f89f5e3;
 const int op::take_excess = 0xd136d3b3;
 
@@ -150,14 +149,6 @@ slice addr_none() asm "b{00} PUSHSLICE";
             .store_ref(body.end_cell())
             .end_cell();
         send_raw_message(msg, 64);
-        return ();
-    }
-
-    ;; the owner can burn their SBT
-    if (op == op::destroy) {
-        throw_unless(401, slice_eq(owner_address, sender_address));
-        send_excesses(owner_address, query_id, 130);
-        store_data(index, collection_address, addr_none(), content, addr_none(), revoked_at);
         return ();
     }
 

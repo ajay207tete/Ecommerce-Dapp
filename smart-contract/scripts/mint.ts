@@ -6,7 +6,9 @@ async function main() {
   if (!target) throw new Error('Usage: npm run mint -- <wallet address>');
 
   const owner = Address.parse(target);
-  const collection = Address.parse(process.env.COLLECTION_ADDRESS as string);
+  const collectionAddress = process.env.SBT_COLLECTION_ADDRESS;
+  if (!collectionAddress) throw new Error('SBT_COLLECTION_ADDRESS is not configured');
+  const collection = Address.parse(collectionAddress);
   const client = getClient();
   const { wallet, key } = await getMinter();
   const opened = client.open(wallet);

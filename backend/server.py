@@ -2,9 +2,11 @@ from fastapi import FastAPI, APIRouter, HTTPException, Depends, Request
 from fastapi.security import HTTPBearer, HTTPAuthorizationCredentials
 from fastapi.middleware.cors import CORSMiddleware
 from motor.motor_asyncio import AsyncIOMotorClient
-from pydantic import BaseModel, Field, EmailStr, ConfigDict
+from pydantic import BaseModel, Field, EmailStr, ConfigDict, field_validator
 from typing import List, Optional, Dict, Any
 from datetime import datetime, timezone, timedelta
+import asyncio
+from decimal import Decimal, InvalidOperation, ROUND_HALF_UP
 from dotenv import load_dotenv
 from pathlib import Path
 import os
@@ -18,8 +20,13 @@ import base64
 import hashlib
 import hmac
 import httpx
+import secrets
+from google.auth.exceptions import GoogleAuthError
+from google.auth.transport.requests import Request as GoogleAuthRequest
+from google.oauth2 import id_token as google_id_token
 from payment_handler import CashfreePayment, NOWPaymentsHandler
 from nft_security import verify_ton_proof
+from pymongo.errors import DuplicateKeyError
 
 # =========================
 # LOAD ENV
@@ -87,17 +94,55 @@ class User(BaseModel):
 
 class UserRegister(BaseModel):
     email: EmailStr
-    password: str
+    password: str = Field(min_length=6, max_length=72)
     wallet_address: Optional[str] = None
+
+    @field_validator("password")
+    @classmethod
+    def password_fits_bcrypt(cls, password: str) -> str:
+        if len(password.encode("utf-8")) > 72:
+            raise ValueError("Password must be at most 72 UTF-8 bytes")
+        return password
 
 
 class UserLogin(BaseModel):
     email: EmailStr
-    password: str
+    password: str = Field(max_length=72)
+
+    @field_validator("password")
+    @classmethod
+    def password_fits_bcrypt(cls, password: str) -> str:
+        if len(password.encode("utf-8")) > 72:
+            raise ValueError("Password must be at most 72 UTF-8 bytes")
+        return password
+
+
+class GoogleLoginRequest(BaseModel):
+    credential: str = Field(min_length=1)
+
+
+class ForgotPasswordRequest(BaseModel):
+    email: EmailStr
+
+
+class ResetPasswordRequest(BaseModel):
+    token: str = Field(min_length=1)
+    password: str = Field(min_length=6, max_length=72)
+
+    @field_validator("password")
+    @classmethod
+    def password_fits_bcrypt(cls, password: str) -> str:
+        if len(password.encode("utf-8")) > 72:
+            raise ValueError("Password must be at most 72 UTF-8 bytes")
+        return password
 
 
 class WalletUpdate(BaseModel):
     wallet_address: str
+
+
+class CartQuantityRequest(BaseModel):
+    quantity: int = Field(ge=1)
 
 
 class Product(BaseModel):
@@ -134,7 +179,14 @@ class CartItem(BaseModel):
     item_type: str
     name: str
     price: float
-    quantity: int = 1
+    quantity: int = Field(default=1, ge=1)
+    size: Optional[str] = None
+    color: Optional[str] = None
+
+
+class CartMergeRequest(BaseModel):
+    guest_cart_id: str = Field(min_length=8, max_length=128)
+    items: List[CartItem] = Field(max_length=100)
 
 
 class ShippingAddress(BaseModel):
@@ -171,6 +223,10 @@ class Payment(BaseModel):
     tx_hash: Optional[str] = None
     pay_address: Optional[str] = None
     pay_amount: Optional[float] = None
+    pay_currency: Optional[str] = None
+    price_currency: Optional[str] = None
+    payin_extra_id: Optional[str] = None
+    payment_session_id: Optional[str] = None
     payment_provider_id: Optional[str] = None
     created_at: datetime = Field(default_factory=lambda: datetime.now(timezone.utc))
 
@@ -298,6 +354,23 @@ async def pin_json_metadata(metadata: Dict[str, Any]) -> str:
         return f"ipfs://{cid}"
 
 
+async def get_wallet_public_key(wallet_address: str) -> str:
+    ton_api_url = os.getenv("TON_API_URL", "https://tonapi.io").rstrip("/")
+    headers = {}
+    if os.getenv("TON_API_KEY"):
+        headers["Authorization"] = f"Bearer {os.environ['TON_API_KEY']}"
+    async with httpx.AsyncClient(timeout=15.0) as client:
+        response = await client.get(
+            f"{ton_api_url}/v2/accounts/{wallet_address}",
+            headers=headers
+        )
+        response.raise_for_status()
+        public_key = response.json().get("public_key")
+        if not public_key:
+            raise HTTPException(status_code=422, detail="TON account has no verifiable wallet public key")
+        return public_key
+
+
 async def submit_mint_job(payload: Dict[str, Any]) -> Dict[str, Any]:
     minter_url = os.getenv("NFT_MINTER_URL")
     minter_token = os.getenv("NFT_MINTER_TOKEN")
@@ -311,6 +384,140 @@ async def submit_mint_job(payload: Dict[str, Any]) -> Dict[str, Any]:
         )
         response.raise_for_status()
         return response.json()
+
+
+async def mint_order_nft(order_id: str, nft_type: str) -> Dict[str, Any]:
+    order = await db.orders.find_one({"id": order_id}, {"_id": 0})
+    if not order:
+        raise HTTPException(status_code=404, detail="Order not found")
+    payment = await db.payments.find_one({"order_id": order_id}, {"_id": 0})
+    if not payment or payment.get("status") not in ("completed", "finished", "confirmed"):
+        raise HTTPException(status_code=409, detail="Payment is not confirmed")
+    if nft_type == "HOTEL_BOOKING_NFT" and order.get("booking_status") != "confirmed":
+        raise HTTPException(status_code=409, detail="Hotel provider has not confirmed this booking")
+    if nft_type == "PRODUCT_NFT" and any(
+        item.get("item_type") == "hotel_booking" for item in order.get("items", [])
+    ):
+        raise HTTPException(status_code=409, detail="Hotel bookings cannot receive product NFTs")
+
+    user = await db.users.find_one({"id": order["user_id"]}, {"_id": 0})
+    if not user or not user.get("wallet_verified") or not user.get("wallet_address"):
+        raise HTTPException(status_code=409, detail="A verified TON wallet is required")
+
+    key_prefix = "hotel" if nft_type == "HOTEL_BOOKING_NFT" else "product"
+    idempotency_key = f"{key_prefix}:{order_id}"
+    existing = await db.nfts.find_one({"idempotency_key": idempotency_key}, {"_id": 0})
+    if existing and existing.get("mint_status") in ("MINTED", "PENDING", "PROCESSING"):
+        return existing
+
+    image_uri = os.getenv("NFT_DEFAULT_IMAGE_URI")
+    if nft_type == "PRODUCT_NFT":
+        first_item = (order.get("items") or [{}])[0]
+        product = await db.products.find_one({"id": first_item.get("item_id")}, {"_id": 0})
+        images = product.get("images", []) if product else []
+        if images and (images[0].startswith("ipfs://") or images[0].startswith("https://")):
+            image_uri = images[0]
+        metadata = {
+            "name": "Thruster Product NFT",
+            "description": "Authentic digital ownership certificate for a Thruster purchase.",
+            "attributes": [
+                {"trait_type": "Product", "value": first_item.get("name", "Thruster Product")},
+                {"trait_type": "Brand", "value": "Thruster"},
+                {"trait_type": "Order ID", "value": order_id},
+                {"trait_type": "Size", "value": first_item.get("size") or "Not specified"},
+                {"trait_type": "Color", "value": first_item.get("color") or "Not specified"},
+                {"trait_type": "NFT Type", "value": "Transferable"}
+            ]
+        }
+    elif nft_type == "HOTEL_BOOKING_NFT":
+        details = order.get("booking_details", {})
+        hotel_image = details.get("hotel_image")
+        if hotel_image and (hotel_image.startswith("ipfs://") or hotel_image.startswith("https://")):
+            image_uri = hotel_image
+        metadata = {
+            "name": "Thruster Hotel Booking NFT",
+            "description": "Digital booking ownership certificate issued by Thruster.",
+            "attributes": [
+                {"trait_type": "Hotel", "value": details.get("hotel_name", "")},
+                {"trait_type": "Booking ID", "value": order_id},
+                {"trait_type": "Check In", "value": details.get("check_in", "")},
+                {"trait_type": "Check Out", "value": details.get("check_out", "")},
+                {"trait_type": "Booking Status", "value": "Confirmed"},
+                {"trait_type": "NFT Type", "value": "Transferable"}
+            ]
+        }
+    else:
+        raise HTTPException(status_code=400, detail="Unsupported order NFT type")
+
+    if not image_uri:
+        raise HTTPException(status_code=503, detail="Configure NFT_DEFAULT_IMAGE_URI or a public IPFS image")
+    metadata["image"] = image_uri
+    metadata_uri = await pin_json_metadata(metadata)
+
+    nft = NFT(
+        id=existing["id"] if existing else str(uuid.uuid4()),
+        nft_type=nft_type,
+        owner_wallet=user["wallet_address"],
+        metadata=metadata,
+        metadata_uri=metadata_uri,
+        mint_status="PENDING",
+        order_id=order_id if nft_type == "PRODUCT_NFT" else None,
+        booking_id=order_id if nft_type == "HOTEL_BOOKING_NFT" else None,
+        idempotency_key=idempotency_key
+    )
+    nft_doc = nft.model_dump()
+    nft_doc["created_at"] = datetime.now(timezone.utc)
+    try:
+        await db.nfts.update_one(
+            {"idempotency_key": idempotency_key},
+            {
+                "$setOnInsert": nft_doc,
+                "$set": {
+                    "owner_wallet": user["wallet_address"],
+                    "metadata": metadata,
+                    "metadata_uri": metadata_uri,
+                    "updated_at": datetime.now(timezone.utc)
+                }
+            },
+            upsert=True
+        )
+    except DuplicateKeyError:
+        pass
+    stored = await db.nfts.find_one({"idempotency_key": idempotency_key}, {"_id": 0})
+    if stored.get("mint_status") in ("MINTED", "PENDING", "PROCESSING"):
+        return stored
+
+    claimed = await db.nfts.update_one(
+        {"id": stored["id"], "mint_status": {"$in": ["FAILED", "PENDING"]}},
+        {"$set": {"mint_status": "PROCESSING", "updated_at": datetime.now(timezone.utc)}}
+    )
+    if claimed.modified_count != 1:
+        return await db.nfts.find_one({"id": stored["id"]}, {"_id": 0})
+
+    try:
+        result = await submit_mint_job({
+            "kind": nft_type,
+            "ownerWallet": user["wallet_address"],
+            "metadataUri": metadata_uri,
+            "idempotencyKey": idempotency_key,
+            "nftId": stored["id"]
+        })
+        await db.nfts.update_one({"id": stored["id"]}, {"$set": {
+            "collection_address": result.get("collectionAddress"),
+            "nft_item_address": result.get("nftItemAddress"),
+            "nft_index": result.get("nftIndex"),
+            "transaction_hash": result.get("transactionHash"),
+            "tx_hash": result.get("transactionHash"),
+            "mint_status": result.get("status", "PENDING").upper()
+        }})
+    except Exception as exc:
+        await db.nfts.update_one({"id": stored["id"]}, {"$set": {
+            "mint_status": "FAILED",
+            "error": str(exc),
+            "updated_at": datetime.now(timezone.utc)
+        }})
+        raise
+    return await db.nfts.find_one({"id": stored["id"]}, {"_id": 0})
 
 
 # =========================
@@ -356,6 +563,29 @@ async def send_welcome_email(user_email: str):
 
     except Exception as e:
         logger.error(f"Resend Error: {e}")
+
+
+async def send_password_reset_email(user_email: str, reset_url: str):
+    await asyncio.to_thread(
+        resend.Emails.send,
+        {
+            "from": "Thruster <info@thruster.in>",
+            "to": [user_email],
+            "subject": "Reset your Thruster password",
+            "html": (
+                "<div style=\"font-family:Arial;padding:30px;background:#f8f9fb;\">"
+                "<div style=\"max-width:650px;margin:auto;background:white;padding:40px;"
+                "border-radius:14px;\">"
+                "<h1>Reset your password</h1>"
+                "<p>Use the link below to choose a new password. This link expires in one hour.</p>"
+                f"<a href=\"{reset_url}\" style=\"display:inline-block;margin-top:20px;"
+                "background:#111;color:white;padding:14px 28px;border-radius:10px;"
+                "text-decoration:none;font-weight:bold;\">Reset password</a>"
+                "<p>If you did not request this, you can ignore this email.</p>"
+                "</div></div>"
+            ),
+        },
+    )
 
 
 # =========================
@@ -415,9 +645,10 @@ async def get_current_user(
 
 @api_router.post("/auth/register")
 async def register(user_data: UserRegister):
+    email = str(user_data.email).lower()
 
     existing = await db.users.find_one({
-        "email": user_data.email
+        "email": email
     })
 
     if existing:
@@ -427,7 +658,7 @@ async def register(user_data: UserRegister):
         )
 
     user = User(
-        email=user_data.email,
+        email=email,
         wallet_address=user_data.wallet_address
     )
 
@@ -456,7 +687,7 @@ async def register(user_data: UserRegister):
 async def login(credentials: UserLogin):
 
     user_data = await db.users.find_one(
-        {"email": credentials.email},
+        {"email": str(credentials.email).lower()},
         {"_id": 0}
     )
 
@@ -466,10 +697,8 @@ async def login(credentials: UserLogin):
             detail="Invalid email or password"
         )
 
-    if not verify_password(
-        credentials.password,
-        user_data["password_hash"]
-    ):
+    password_hash = user_data.get("password_hash")
+    if not password_hash or not verify_password(credentials.password, password_hash):
         raise HTTPException(
             status_code=401,
             detail="Invalid email or password"
@@ -486,6 +715,118 @@ async def login(credentials: UserLogin):
     }
 
 
+@api_router.post("/auth/google")
+async def google_login(credentials: GoogleLoginRequest):
+    google_client_id = os.getenv("GOOGLE_CLIENT_ID")
+    if not google_client_id:
+        raise HTTPException(status_code=503, detail="Google sign-in is not configured")
+
+    try:
+        google_user = google_id_token.verify_oauth2_token(
+            credentials.credential,
+            GoogleAuthRequest(),
+            google_client_id,
+        )
+    except (ValueError, GoogleAuthError):
+        raise HTTPException(status_code=401, detail="Invalid Google credential")
+
+    email = google_user.get("email")
+    google_sub = google_user.get("sub")
+    if not email or not google_sub or google_user.get("email_verified") is not True:
+        raise HTTPException(status_code=401, detail="Google account email is not verified")
+
+    email = email.lower()
+    user_data = await db.users.find_one({"google_sub": google_sub}, {"_id": 0})
+    if not user_data:
+        user_data = await db.users.find_one({"email": email}, {"_id": 0})
+
+    if user_data:
+        existing_google_sub = user_data.get("google_sub")
+        if existing_google_sub != google_sub:
+            raise HTTPException(
+                status_code=409,
+                detail="An account with this email already exists. Sign in with your password.",
+            )
+    else:
+        user = User(email=email)
+        user_data = user.model_dump()
+        user_data.update({"google_sub": google_sub, "password_hash": None})
+        try:
+            await db.users.insert_one(user_data)
+        except DuplicateKeyError:
+            user_data = await db.users.find_one({"google_sub": google_sub}, {"_id": 0})
+            if not user_data:
+                raise HTTPException(status_code=409, detail="Unable to create Google account")
+
+    token = create_access_token({
+        "sub": user_data["id"],
+        "email": user_data["email"],
+    })
+    return {"token": token, "user": User(**user_data)}
+
+
+@api_router.post("/auth/forgot-password")
+async def forgot_password(request: ForgotPasswordRequest):
+    generic_response = {
+        "message": "If an account exists for that email, a password reset link will be sent."
+    }
+    if not os.getenv("RESEND_API_KEY"):
+        raise HTTPException(status_code=503, detail="Password reset email is not configured")
+
+    user_data = await db.users.find_one({"email": str(request.email).lower()}, {"_id": 0})
+    if not user_data:
+        return generic_response
+
+    now = datetime.now(timezone.utc)
+    recent_request = await db.password_reset_tokens.find_one({
+        "user_id": user_data["id"],
+        "created_at": {"$gt": now - timedelta(minutes=1)},
+    })
+    if recent_request:
+        return generic_response
+
+    raw_token = secrets.token_urlsafe(32)
+    token_hash = hashlib.sha256(raw_token.encode("utf-8")).hexdigest()
+    await db.password_reset_tokens.delete_many({"user_id": user_data["id"]})
+    await db.password_reset_tokens.insert_one({
+        "user_id": user_data["id"],
+        "token_hash": token_hash,
+        "created_at": now,
+        "expires_at": now + timedelta(hours=1),
+    })
+
+    frontend_url = os.getenv("FRONTEND_URL", "https://www.thruster.in").rstrip("/")
+    reset_url = f"{frontend_url}/reset-password?token={raw_token}"
+    try:
+        await send_password_reset_email(user_data["email"], reset_url)
+    except Exception:
+        await db.password_reset_tokens.delete_one({"token_hash": token_hash})
+        logger.exception("Could not send password reset email")
+
+    return generic_response
+
+
+@api_router.post("/auth/reset-password")
+async def reset_password(request: ResetPasswordRequest):
+    token_hash = hashlib.sha256(request.token.encode("utf-8")).hexdigest()
+    reset_record = await db.password_reset_tokens.find_one_and_delete({
+        "token_hash": token_hash,
+        "expires_at": {"$gt": datetime.now(timezone.utc)},
+    })
+    if not reset_record:
+        raise HTTPException(status_code=400, detail="Reset link is invalid or has expired")
+
+    result = await db.users.update_one(
+        {"id": reset_record["user_id"]},
+        {"$set": {"password_hash": hash_password(request.password)}},
+    )
+    if result.matched_count != 1:
+        raise HTTPException(status_code=400, detail="Reset link is invalid or has expired")
+
+    await db.password_reset_tokens.delete_many({"user_id": reset_record["user_id"]})
+    return {"message": "Password reset successful"}
+
+
 @api_router.get("/auth/me")
 async def get_me(
     current_user: User = Depends(get_current_user)
@@ -498,19 +839,12 @@ async def update_wallet(
     wallet_data: WalletUpdate,
     current_user: User = Depends(get_current_user)
 ):
-
-    await db.users.update_one(
-        {"id": current_user.id},
-        {
-            "$set": {
-                "wallet_address": wallet_data.wallet_address
-            }
-        }
-    )
-
-    return {
-        "message": "Wallet updated successfully"
-    }
+    if not current_user.wallet_verified or current_user.wallet_address != wallet_data.wallet_address:
+        raise HTTPException(
+            status_code=400,
+            detail="Wallet ownership must be verified with TON Connect proof"
+        )
+    return {"message": "Wallet verified"}
 
 
 # =========================
@@ -645,7 +979,12 @@ async def add_to_cart(
     existing_item = next(
         (
             i for i in cart["items"]
-            if i["item_id"] == item.item_id
+            if (
+                i["item_id"] == item.item_id
+                and i.get("item_type") == item.item_type
+                and i.get("size") == item.size
+                and i.get("color") == item.color
+            )
         ),
         None
     )
@@ -668,6 +1007,54 @@ async def add_to_cart(
     return cart
 
 
+@api_router.post("/cart/merge")
+async def merge_guest_cart(
+    request: CartMergeRequest,
+    current_user: User = Depends(get_current_user),
+):
+    cart = await db.carts.find_one(
+        {"user_id": current_user.id},
+        {"_id": 0},
+    ) or {"user_id": current_user.id, "items": [], "merged_guest_cart_ids": []}
+
+    if request.guest_cart_id in cart.get("merged_guest_cart_ids", []):
+        return cart
+
+    merged_items = cart.get("items", [])
+    for guest_item in request.items:
+        item_data = guest_item.model_dump()
+        existing_item = next(
+            (
+                item for item in merged_items
+                if (
+                    item.get("item_id") == item_data["item_id"]
+                    and item.get("item_type") == item_data["item_type"]
+                    and item.get("size") == item_data.get("size")
+                    and item.get("color") == item_data.get("color")
+                )
+            ),
+            None,
+        )
+        if existing_item:
+            existing_item["quantity"] += item_data["quantity"]
+        else:
+            merged_items.append(item_data)
+
+    await db.carts.update_one(
+        {"user_id": current_user.id},
+        {
+            "$set": {"items": merged_items},
+            "$addToSet": {"merged_guest_cart_ids": request.guest_cart_id},
+            "$setOnInsert": {"user_id": current_user.id},
+        },
+        upsert=True,
+    )
+    return await db.carts.find_one(
+        {"user_id": current_user.id},
+        {"_id": 0},
+    )
+
+
 @api_router.get("/cart")
 async def get_cart(
     current_user: User = Depends(get_current_user)
@@ -685,6 +1072,49 @@ async def get_cart(
         }
 
     return cart
+
+
+@api_router.patch("/cart/{item_id}/quantity")
+async def update_cart_quantity(
+    item_id: str,
+    quantity_data: CartQuantityRequest,
+    current_user: User = Depends(get_current_user),
+):
+    result = await db.carts.update_one(
+        {
+            "user_id": current_user.id,
+            "items.item_id": item_id,
+        },
+        {"$set": {"items.$.quantity": quantity_data.quantity}},
+    )
+    if result.matched_count == 0:
+        raise HTTPException(status_code=404, detail="Cart item not found")
+
+    return await db.carts.find_one(
+        {"user_id": current_user.id},
+        {"_id": 0},
+    )
+
+
+@api_router.delete("/cart")
+async def clear_cart(current_user: User = Depends(get_current_user)):
+    await db.carts.delete_one({"user_id": current_user.id})
+    return {"user_id": current_user.id, "items": []}
+
+
+@api_router.delete("/cart/{item_id}")
+async def remove_from_cart(
+    item_id: str,
+    current_user: User = Depends(get_current_user),
+):
+    await db.carts.update_one(
+        {"user_id": current_user.id},
+        {"$pull": {"items": {"item_id": item_id}}},
+    )
+    return await db.carts.find_one(
+        {"user_id": current_user.id},
+        {"_id": 0},
+    ) or {"user_id": current_user.id, "items": []}
 
 
 # =========================
@@ -766,6 +1196,7 @@ async def create_hotel_booking(
     )
 
     order_doc = order.model_dump()
+    order_doc["booking_status"] = "pending"
 
     order_doc["booking_details"] = {
     "hotel_name": booking.hotel_name,
@@ -805,6 +1236,9 @@ async def get_payment_status(
             status_code=404,
             detail="Payment not found"
         )
+    order = await db.orders.find_one({"id": payment["order_id"]}, {"_id": 0})
+    if not order or order.get("user_id") != current_user.id:
+        raise HTTPException(status_code=404, detail="Payment not found")
 
     return payment
 
@@ -812,12 +1246,31 @@ async def get_payment_status(
 # CASHFREE PAYMENT
 # =========================
 
-import requests
 
-CASHFREE_APP_ID = os.getenv("CASHFREE_CLIENT_ID")
-CASHFREE_SECRET_KEY = os.getenv("CASHFREE_CLIENT_SECRET")
+def payment_amount_inr(order: Dict[str, Any]) -> Decimal:
+    try:
+        amount = Decimal(str(order["total"])).quantize(
+            Decimal("0.01"),
+            rounding=ROUND_HALF_UP
+        )
+    except (KeyError, InvalidOperation, TypeError, ValueError):
+        raise HTTPException(status_code=400, detail="Order total is invalid")
+    if not amount.is_finite() or amount <= 0:
+        raise HTTPException(status_code=400, detail="Order total must be greater than zero")
+    return amount
 
-CASHFREE_BASE_URL = "https://api.cashfree.com/pg"
+
+def provider_amount_matches(actual: Any, expected: Any) -> bool:
+    try:
+        actual_amount = Decimal(str(actual))
+        expected_amount = Decimal(str(expected))
+    except (InvalidOperation, TypeError, ValueError):
+        return False
+    return (
+        actual_amount.is_finite()
+        and expected_amount.is_finite()
+        and abs(actual_amount - expected_amount) <= Decimal("0.01")
+    )
 
 
 @api_router.post("/payments/create-inr")
@@ -836,63 +1289,43 @@ async def create_inr_payment(
             status_code=404,
             detail="Order not found"
         )
+    if order.get("user_id") != current_user.id:
+        raise HTTPException(status_code=404, detail="Order not found")
 
+    if order.get("status") == "completed":
+        raise HTTPException(status_code=409, detail="Order has already been paid")
+    amount = payment_amount_inr(order)
     cashfree_order_id = f"thruster_{uuid.uuid4().hex[:12]}"
 
-    headers = {
-        "x-client-id": CASHFREE_APP_ID,
-        "x-client-secret": CASHFREE_SECRET_KEY,
-        "x-api-version": "2023-08-01",
-        "Content-Type": "application/json"
-    }
-
-    payload = {
-        "order_id": cashfree_order_id,
-        "order_amount": float(order["total"]),
-        "order_currency": "INR",
-        "customer_details": {
-            "customer_id": current_user.id,
+    try:
+        handler = CashfreePayment()
+        data = await handler.create_order({
+            "order_id": cashfree_order_id,
+            "amount": amount,
+            "user_id": current_user.id,
             "customer_email": current_user.email,
             "customer_phone": (
-                order.get("shipping_address", {})
-                .get("phone", "9999999999")
+                order.get("shipping_address", {}) or {}
+            ).get("phone"),
+            "return_url": (
+                f"{os.getenv('FRONTEND_URL', 'https://www.thruster.in').rstrip('/')}"
+                f"/payment-success?order_id={order_id}"
             )
-        },
-        "order_meta": {
-            "return_url":
-            f"https://www.thruster.in/payment-success?order_id={order_id}"
-        }
-    }
-
-    try:
-
-        response = requests.post(
-            f"{CASHFREE_BASE_URL}/orders",
-            headers=headers,
-            json=payload
-        )
-
-        data = response.json()
-
-        logger.info(f"CASHFREE STATUS CODE: {response.status_code}")
-        logger.info(f"CASHFREE RESPONSE: {data}")
-
-        if response.status_code not in [200, 201]:
-
-            logger.error("CASHFREE FAILED")
-
-            raise HTTPException(
-                status_code=400,
-                detail=data
-            )
+        })
+        payment_session_id = data.get("payment_session_id")
+        if not payment_session_id:
+            logger.error("Cashfree response did not contain a payment session")
+            raise HTTPException(status_code=502, detail="Cashfree did not create a payment session")
 
         payment = Payment(
             order_id=order_id,
-            amount=order["total"],
+            amount=float(amount),
             currency="INR",
+            price_currency="INR",
             method="cashfree",
             status="pending",
-            payment_provider_id=data["cf_order_id"]
+            payment_provider_id=cashfree_order_id,
+            payment_session_id=payment_session_id
         )
 
         await db.payments.insert_one(
@@ -910,27 +1343,35 @@ async def create_inr_payment(
 
         return {
             "success": True,
-            "payment_session_id": data["payment_session_id"],
-            "cf_order_id": data["cf_order_id"]
+            "payment_session_id": payment_session_id,
+            "cf_order_id": data.get("cf_order_id"),
+            "mode": handler.env
         }
 
     except HTTPException as e:
         raise e
 
-    except Exception as e:
-
-        logger.error(str(e))
-
-        raise HTTPException(
-            status_code=500,
-            detail=f"Cashfree Error: {str(e)}"
-        )
+    except (RuntimeError, ValueError) as exc:
+        logger.error("Cashfree is not configured: %s", exc)
+        raise HTTPException(status_code=503, detail="Cashfree payment is not configured")
+    except Exception as exc:
+        logger.exception("Cashfree order creation failed")
+        raise HTTPException(status_code=502, detail="Cashfree could not create the payment")
   
 # =========================
 # NOWPAYMENTS CRYPTO PAYMENT
 # =========================
 
-NOWPAYMENTS_API_KEY = os.getenv("NOWPAYMENTS_API_KEY")
+NOWPAYMENTS_CURRENCIES = {
+    "ton",
+    "bnbbsc",
+    "usdtton",
+    "usdttrc20",
+    "usdtbsc",
+    "btc",
+    "eth",
+    "sol"
+}
 
 @api_router.post("/payments/create-crypto")
 async def create_crypto_payment(
@@ -949,55 +1390,40 @@ async def create_crypto_payment(
             status_code=404,
             detail="Order not found"
         )
+    if order.get("user_id") != current_user.id:
+        raise HTTPException(status_code=404, detail="Order not found")
+    if order.get("status") == "completed":
+        raise HTTPException(status_code=409, detail="Order has already been paid")
 
-    headers = {
-        "x-api-key": NOWPAYMENTS_API_KEY,
-        "Content-Type": "application/json"
-    }
-
-    payload = {
-        "price_amount": float(order["total"]),
-        "price_currency": "usd",
-        "pay_currency": pay_currency,
-        "order_id": order_id,
-        "order_description": "Thruster Order Payment",
-        "ipn_callback_url":
-        "https://www.thruster.in/api/payments/ipn",
-
-        "success_url":
-        f"https://www.thruster.in/payment-success?order_id={order_id}",
-
-        "cancel_url":
-        "https://www.thruster.in/checkout"
-    }
+    pay_currency = pay_currency.lower()
+    if pay_currency not in NOWPAYMENTS_CURRENCIES:
+        raise HTTPException(status_code=422, detail="Unsupported cryptocurrency or network")
+    amount = payment_amount_inr(order)
 
     try:
-
-        response = requests.post(
-            "https://api.nowpayments.io/v1/payment",
-            headers=headers,
-            json=payload
-        )
-
-        data = response.json()
-
-        print(data)
-
-        if response.status_code not in [200, 201]:
-            raise HTTPException(
-                status_code=400,
-                detail=data
-            )
+        data = await NOWPaymentsHandler().create_payment({
+            "amount": amount,
+            "price_currency": "inr",
+            "pay_currency": pay_currency,
+            "order_id": order_id,
+            "description": "Thruster Order Payment"
+        })
+        if not data.get("payment_id") or not data.get("pay_amount"):
+            logger.error("NOWPayments response omitted required payment details")
+            raise HTTPException(status_code=502, detail="NOWPayments returned incomplete payment details")
 
         payment = Payment(
             order_id=order_id,
-            amount=order["total"],
-            currency=pay_currency,
+            amount=float(amount),
+            currency="INR",
+            price_currency="INR",
+            pay_currency=pay_currency,
             method="nowpayments",
             status="pending",
             payment_provider_id=str(data["payment_id"]),
             pay_address=data.get("pay_address"),
-            pay_amount=data.get("pay_amount")
+            pay_amount=float(data["pay_amount"]),
+            payin_extra_id=data.get("payin_extra_id")
         )
 
         await db.payments.insert_one(
@@ -1019,17 +1445,27 @@ async def create_crypto_payment(
             "payment_id": data["payment_id"],
             "pay_address": data.get("pay_address"),
             "pay_amount": data.get("pay_amount"),
-            "currency": pay_currency,
-            "amount": order["total"]
+            "payin_extra_id": data.get("payin_extra_id"),
+            "currency": "INR",
+            "pay_currency": pay_currency,
+            "price_currency": "INR",
+            "amount": float(amount),
+            "order_id": order_id
         }
 
+    except HTTPException:
+        raise
+    except RuntimeError as exc:
+        logger.error("NOWPayments is not configured: %s", exc)
+        raise HTTPException(status_code=503, detail="NOWPayments is not configured")
+    except httpx.HTTPStatusError as exc:
+        logger.error("NOWPayments rejected payment creation with HTTP %s", exc.response.status_code)
+        raise HTTPException(status_code=502, detail="NOWPayments could not create the payment")
     except Exception as e:
-
-        print(str(e))
-
+        logger.exception("NOWPayments payment creation failed")
         raise HTTPException(
-            status_code=500,
-            detail=str(e)
+            status_code=502,
+            detail="NOWPayments could not create the payment"
         )
 
 # =========================
@@ -1053,10 +1489,15 @@ async def verify_payment(
             detail="Order not found"
         )
 
-    payment = await db.payments.find_one(
-        {"order_id": order_id},
-        {"_id": 0}
-    )
+    payment = None
+    if order.get("payment_id"):
+        payment = await db.payments.find_one({"id": order["payment_id"]}, {"_id": 0})
+    if not payment:
+        payment = await db.payments.find_one(
+            {"order_id": order_id},
+            {"_id": 0},
+            sort=[("created_at", -1)]
+        )
 
     if not payment:
         raise HTTPException(
@@ -1066,23 +1507,43 @@ async def verify_payment(
 
     if order.get("user_id") != current_user.id:
         raise HTTPException(status_code=403, detail="Payment does not belong to this user")
+    if payment.get("status") == "completed" and order.get("status") == "completed":
+        return {"success": True, "message": "Payment already confirmed"}
 
-    provider_status = None
+    provider_data = {}
     try:
         if payment.get("method") == "cashfree":
-            provider_status = (await CashfreePayment().get_order_status(order_id)).get("order_status")
-        elif payment.get("method") == "nowpayments":
-            provider_status = (await NOWPaymentsHandler().get_payment_status(
+            provider_data = await CashfreePayment().get_order_status(
                 payment.get("payment_provider_id")
-            )).get("payment_status")
+            )
+        elif payment.get("method") == "nowpayments":
+            provider_data = await NOWPaymentsHandler().get_payment_status(
+                payment.get("payment_provider_id")
+            )
     except Exception as exc:
         logger.error("Payment provider verification failed: %s", exc)
         raise HTTPException(status_code=502, detail="Payment provider could not verify status")
 
-    confirmed = provider_status in ("PAID", "SUCCESS", "finished", "confirmed")
+    provider_status = str(
+        provider_data.get("order_status") or provider_data.get("payment_status") or ""
+    ).lower()
+    confirmed = provider_status in ("paid", "success", "finished")
     if not confirmed:
         await db.payments.update_one({"id": payment["id"]}, {"$set": {"status": provider_status or "pending"}})
         raise HTTPException(status_code=409, detail="Payment is not confirmed")
+
+    if payment.get("method") == "cashfree":
+        provider_amount = provider_data.get("order_amount")
+        provider_currency = str(provider_data.get("order_currency", "")).upper()
+    else:
+        provider_amount = provider_data.get("price_amount")
+        provider_currency = str(provider_data.get("price_currency", "")).upper()
+    if (
+        provider_amount is None
+        or not provider_amount_matches(provider_amount, payment["amount"])
+        or provider_currency != str(payment.get("price_currency") or payment.get("currency")).upper()
+    ):
+        raise HTTPException(status_code=409, detail="Provider payment amount or currency does not match the order")
 
     # Mark success only after provider confirmation
     await db.payments.update_one(
@@ -1108,11 +1569,176 @@ async def verify_payment(
     await db.carts.delete_one({
         "user_id": current_user.id
     })
+    try:
+        await mint_eligible_order_nft(order_id, order)
+    except Exception as exc:
+        logger.error("Paid order NFT mint will need retry for %s: %s", order_id, exc)
 
     return {
         "success": True,
         "message": "Payment verified"
     }
+
+
+async def mint_eligible_order_nft(order_id: str, order: Optional[Dict[str, Any]] = None):
+    if order is None:
+        order = await db.orders.find_one({"id": order_id}, {"_id": 0})
+    if not order:
+        raise HTTPException(status_code=404, detail="Order not found")
+
+    is_hotel_booking = any(
+        item.get("item_type") == "hotel_booking" for item in order.get("items", [])
+    )
+    if is_hotel_booking:
+        if order.get("booking_status") != "confirmed":
+            return None
+        return await mint_order_nft(order_id, "HOTEL_BOOKING_NFT")
+    return await mint_order_nft(order_id, "PRODUCT_NFT")
+
+
+async def apply_confirmed_payment(payment: Dict[str, Any], transaction_hash: Optional[str] = None):
+    order_id = payment["order_id"]
+    await db.payments.update_one(
+        {"id": payment["id"]},
+        {"$set": {
+            "status": "completed",
+            "tx_hash": transaction_hash or payment.get("tx_hash"),
+            "updated_at": datetime.now(timezone.utc)
+        }}
+    )
+    order = await db.orders.find_one({"id": order_id}, {"_id": 0})
+    if not order:
+        raise HTTPException(status_code=404, detail="Payment order not found")
+    await db.orders.update_one(
+        {"id": order_id},
+        {"$set": {"status": "completed", "paid_at": datetime.now(timezone.utc)}}
+    )
+    await db.carts.delete_one({"user_id": order["user_id"]})
+
+    await mint_eligible_order_nft(order_id, order)
+
+
+@api_router.post("/webhooks/cashfree")
+async def cashfree_webhook(request: Request):
+    raw_body = await request.body()
+    timestamp = request.headers.get("x-webhook-timestamp", "")
+    signature = request.headers.get("x-webhook-signature", "")
+    if not timestamp or not signature or not CashfreePayment().verify_webhook_signature(
+        timestamp, raw_body.decode("utf-8"), signature
+    ):
+        raise HTTPException(status_code=401, detail="Invalid Cashfree webhook signature")
+
+    payload = json.loads(raw_body)
+    event_data = payload.get("data", {})
+    external_order_id = event_data.get("order", {}).get("order_id")
+    payment_data = event_data.get("payment", {})
+    if not external_order_id:
+        raise HTTPException(status_code=400, detail="Cashfree order ID is missing")
+
+    payment = await db.payments.find_one(
+        {"payment_provider_id": external_order_id, "method": "cashfree"},
+        {"_id": 0}
+    )
+    if not payment:
+        raise HTTPException(status_code=404, detail="Payment not found")
+
+    status = payment_data.get("payment_status")
+    if payment.get("status") == "completed":
+        return {"success": True, "status": "completed"}
+    if status != "SUCCESS":
+        await db.payments.update_one(
+            {"id": payment["id"]},
+            {"$set": {"status": str(status or "pending").lower()}}
+        )
+        return {"success": True, "status": status or "pending"}
+
+    order_amount = payment_data.get("payment_amount") or event_data.get("order", {}).get("order_amount")
+    order_currency = str(event_data.get("order", {}).get("order_currency", "")).upper()
+    if (
+        order_amount is None
+        or not provider_amount_matches(order_amount, payment["amount"])
+        or order_currency != str(payment.get("price_currency") or payment.get("currency")).upper()
+    ):
+        raise HTTPException(status_code=409, detail="Cashfree payment amount or currency does not match the order")
+    await apply_confirmed_payment(payment, payment_data.get("cf_payment_id"))
+    return {"success": True, "status": "completed"}
+
+
+@api_router.post("/webhooks/nowpayments")
+async def nowpayments_webhook(request: Request):
+    raw_body = await request.body()
+    signature = request.headers.get("x-nowpayments-sig", "")
+    if not signature or not NOWPaymentsHandler().verify_ipn_signature(
+        raw_body.decode("utf-8"), signature
+    ):
+        raise HTTPException(status_code=401, detail="Invalid NOWPayments webhook signature")
+
+    payload = json.loads(raw_body)
+    payment_id = str(payload.get("payment_id", ""))
+    payment = await db.payments.find_one(
+        {"payment_provider_id": payment_id, "method": "nowpayments"},
+        {"_id": 0}
+    )
+    if not payment or str(payload.get("order_id")) != payment["order_id"]:
+        raise HTTPException(status_code=404, detail="Payment not found")
+
+    provider_status = str(payload.get("payment_status", "")).lower()
+    if payment.get("status") == "completed":
+        return {"success": True, "status": "completed"}
+    if provider_status != "finished":
+        await db.payments.update_one(
+            {"id": payment["id"]},
+            {"$set": {"status": provider_status or "pending"}}
+        )
+        return {"success": True, "status": provider_status or "pending"}
+    price_amount = payload.get("price_amount")
+    price_currency = str(payload.get("price_currency", "")).upper()
+    if (
+        price_amount is None
+        or not provider_amount_matches(price_amount, payment["amount"])
+        or price_currency != str(payment.get("price_currency") or "USD").upper()
+    ):
+        raise HTTPException(status_code=409, detail="NOWPayments amount or currency does not match the order")
+    await apply_confirmed_payment(payment, payload.get("payin_hash"))
+    return {"success": True, "status": "completed"}
+
+
+@api_router.post("/webhooks/hotel-booking")
+async def hotel_booking_webhook(request: Request):
+    raw_body = await request.body()
+    secret = os.getenv("HOTEL_BOOKING_WEBHOOK_SECRET")
+    signature = request.headers.get("x-thruster-signature", "")
+    if not secret:
+        raise HTTPException(status_code=503, detail="Hotel booking webhook is not configured")
+    expected = hmac.new(secret.encode(), raw_body, hashlib.sha256).hexdigest()
+    if not hmac.compare_digest(expected, signature):
+        raise HTTPException(status_code=401, detail="Invalid hotel booking webhook signature")
+
+    payload = json.loads(raw_body)
+    booking_id = payload.get("booking_id")
+    provider_status = str(payload.get("status", "")).lower()
+    if not booking_id or provider_status not in ("confirmed", "rejected", "cancelled"):
+        raise HTTPException(status_code=400, detail="Invalid booking confirmation event")
+    order = await db.orders.find_one({"id": booking_id}, {"_id": 0})
+    if not order or not any(
+        item.get("item_type") == "hotel_booking" for item in order.get("items", [])
+    ):
+        raise HTTPException(status_code=404, detail="Hotel booking not found")
+
+    await db.orders.update_one(
+        {"id": booking_id},
+        {"$set": {
+            "booking_status": provider_status,
+            "booking_provider_reference": payload.get("provider_reference"),
+            "booking_status_updated_at": datetime.now(timezone.utc)
+        }}
+    )
+    order["booking_status"] = provider_status
+    if provider_status == "confirmed":
+        payment = await db.payments.find_one({"order_id": booking_id}, {"_id": 0})
+        if payment and payment.get("status") in ("completed", "finished", "confirmed"):
+            await mint_eligible_order_nft(booking_id, order)
+    return {"success": True, "booking_status": provider_status}
 
 # =========================
 # NFTS
@@ -1123,13 +1749,60 @@ async def verify_wallet(
     request: WalletVerify,
     current_user: User = Depends(get_current_user)
 ):
-    if not verify_ton_proof(request.wallet_address, request.proof):
+    challenge = await db.wallet_proof_challenges.find_one({
+        "user_id": current_user.id,
+        "payload": request.proof.get("payload"),
+        "expires_at": {"$gt": datetime.now(timezone.utc)}
+    })
+    if not challenge:
+        raise HTTPException(status_code=401, detail="Wallet proof challenge is missing, expired, or already used")
+
+    domain = os.getenv("TON_CONNECT_DOMAIN")
+    if not domain:
+        raise HTTPException(status_code=503, detail="TON_CONNECT_DOMAIN is not configured")
+    try:
+        public_key = await get_wallet_public_key(request.wallet_address)
+    except httpx.HTTPError as exc:
+        logger.error("TON account public-key lookup failed: %s", exc)
+        raise HTTPException(status_code=502, detail="Unable to verify TON wallet account")
+    if not verify_ton_proof(
+        request.wallet_address,
+        request.proof,
+        expected_public_key=public_key,
+        expected_domain=domain
+    ):
         raise HTTPException(status_code=401, detail="Invalid TON wallet proof")
-    await db.users.update_one(
-        {"id": current_user.id},
-        {"$set": {"wallet_address": request.wallet_address, "wallet_verified": True}}
-    )
+    existing_owner = await db.users.find_one({
+        "wallet_address": request.wallet_address,
+        "id": {"$ne": current_user.id}
+    })
+    if existing_owner:
+        raise HTTPException(status_code=409, detail="Wallet is already linked to another account")
+
+    consumed = await db.wallet_proof_challenges.delete_one({
+        "user_id": current_user.id,
+        "payload": request.proof.get("payload")
+    })
+    if consumed.deleted_count != 1:
+        raise HTTPException(status_code=409, detail="Wallet proof challenge has already been used")
+
+    await db.users.update_one({"id": current_user.id}, {"$set": {
+        "wallet_address": request.wallet_address,
+        "wallet_verified": True
+    }})
     return {"success": True, "wallet_address": request.wallet_address, "wallet_verified": True}
+
+
+@api_router.post("/nft/wallet-proof-challenge")
+async def wallet_proof_challenge(current_user: User = Depends(get_current_user)):
+    payload = f"thruster-wallet-proof:{current_user.id}:{secrets.token_urlsafe(32)}"
+    expires_at = datetime.now(timezone.utc) + timedelta(minutes=5)
+    await db.wallet_proof_challenges.update_one(
+        {"user_id": current_user.id},
+        {"$set": {"payload": payload, "expires_at": expires_at}},
+        upsert=True
+    )
+    return {"payload": payload, "expires_at": expires_at}
 
 
 @api_router.post("/nft/mint-genesis")
@@ -1202,66 +1875,12 @@ async def mint_product(
     request: MintProductRequest,
     current_user: User = Depends(get_current_user)
 ):
-    key = request.idempotency_key or f"product:{request.order_id}"
-    existing = await db.nfts.find_one({"idempotency_key": key}, {"_id": 0})
-    if existing and existing.get("mint_status") in ("MINTED", "PENDING", "PROCESSING"):
-        return existing
-
     order = await db.orders.find_one({"id": request.order_id}, {"_id": 0})
-    payment = await db.payments.find_one({"order_id": request.order_id}, {"_id": 0})
     if not order or order.get("user_id") != current_user.id:
         raise HTTPException(status_code=404, detail="Order not found")
-    if not payment or payment.get("status") not in ("completed", "finished", "confirmed"):
-        raise HTTPException(status_code=409, detail="Payment is not confirmed")
-    if not current_user.wallet_address:
-        raise HTTPException(status_code=400, detail="Wallet is not connected")
-
-    nft = NFT(
-        id=existing["id"] if existing else str(uuid.uuid4()),
-        nft_type="PRODUCT_NFT",
-        owner_wallet=current_user.wallet_address,
-        mint_status="PENDING",
-        order_id=request.order_id,
-        idempotency_key=key,
-        metadata={
-            "name": "Thruster Product NFT",
-            "description": "Authentic digital ownership certificate for a Thruster purchase.",
-            "attributes": [
-                {"trait_type": "Product", "value": order["items"][0]["name"] if order["items"] else "Thruster Product"},
-                {"trait_type": "Brand", "value": "Thruster"},
-                {"trait_type": "Order ID", "value": request.order_id},
-                {"trait_type": "NFT Type", "value": "Transferable"}
-            ]
-        }
-    )
-    nft.metadata_uri = await pin_json_metadata(nft.metadata)
-    doc = nft.model_dump()
-    doc["created_at"] = datetime.now(timezone.utc)
-    await db.nfts.update_one(
-        {"idempotency_key": key},
-        {"$setOnInsert": doc, "$set": {"mint_status": "PENDING"}},
-        upsert=True
-    )
-    await db.nfts.update_one({"id": nft.id}, {"$set": {"mint_status": "PROCESSING"}})
-    try:
-        result = await submit_mint_job({
-            "kind": "PRODUCT_NFT",
-            "ownerWallet": current_user.wallet_address,
-            "metadataUri": nft.metadata_uri,
-            "idempotencyKey": key,
-            "nftId": nft.id
-        })
-        await db.nfts.update_one({"id": nft.id}, {"$set": {
-            "collection_address": result.get("collectionAddress"),
-            "nft_item_address": result.get("nftItemAddress"),
-            "nft_index": result.get("nftIndex"),
-            "transaction_hash": result.get("transactionHash"),
-            "mint_status": "MINTED" if result.get("minted") else "PENDING"
-        }})
-    except Exception as exc:
-        await db.nfts.update_one({"id": nft.id}, {"$set": {"mint_status": "FAILED", "error": str(exc)}})
-        raise
-    return await db.nfts.find_one({"id": nft.id}, {"_id": 0})
+    if request.idempotency_key and request.idempotency_key != f"product:{request.order_id}":
+        raise HTTPException(status_code=400, detail="Idempotency key does not match the order")
+    return await mint_order_nft(request.order_id, "PRODUCT_NFT")
 
 
 @api_router.post("/nft/mint-hotel")
@@ -1269,69 +1888,12 @@ async def mint_hotel(
     request: MintHotelRequest,
     current_user: User = Depends(get_current_user)
 ):
-    key = request.idempotency_key or f"hotel:{request.booking_id}"
-    existing = await db.nfts.find_one({"idempotency_key": key}, {"_id": 0})
-    if existing and existing.get("mint_status") in ("MINTED", "PENDING", "PROCESSING"):
-        return existing
-
     order = await db.orders.find_one({"id": request.booking_id}, {"_id": 0})
-    payment = await db.payments.find_one({"order_id": request.booking_id}, {"_id": 0})
     if not order or order.get("user_id") != current_user.id:
         raise HTTPException(status_code=404, detail="Booking not found")
-    if not payment or payment.get("status") not in ("completed", "finished", "confirmed"):
-        raise HTTPException(status_code=409, detail="Booking payment is not confirmed")
-    if order.get("status") != "completed":
-        raise HTTPException(status_code=409, detail="Booking is not confirmed")
-
-    details = order.get("booking_details", {})
-    nft = NFT(
-        id=existing["id"] if existing else str(uuid.uuid4()),
-        nft_type="HOTEL_BOOKING_NFT",
-        owner_wallet=current_user.wallet_address,
-        mint_status="PENDING",
-        booking_id=request.booking_id,
-        idempotency_key=key,
-        metadata={
-            "name": "Thruster Hotel Booking NFT",
-            "description": "Digital booking ownership certificate issued by Thruster.",
-            "attributes": [
-                {"trait_type": "Hotel", "value": details.get("hotel_name", "")},
-                {"trait_type": "Booking ID", "value": request.booking_id},
-                {"trait_type": "Check In", "value": details.get("check_in", "")},
-                {"trait_type": "Check Out", "value": details.get("check_out", "")},
-                {"trait_type": "Booking Status", "value": "Confirmed"},
-                {"trait_type": "NFT Type", "value": "Transferable"}
-            ]
-        }
-    )
-    nft.metadata_uri = await pin_json_metadata(nft.metadata)
-    doc = nft.model_dump()
-    doc["created_at"] = datetime.now(timezone.utc)
-    await db.nfts.update_one(
-        {"idempotency_key": key},
-        {"$setOnInsert": doc, "$set": {"mint_status": "PENDING"}},
-        upsert=True
-    )
-    await db.nfts.update_one({"id": nft.id}, {"$set": {"mint_status": "PROCESSING"}})
-    try:
-        result = await submit_mint_job({
-            "kind": "HOTEL_BOOKING_NFT",
-            "ownerWallet": current_user.wallet_address,
-            "metadataUri": nft.metadata_uri,
-            "idempotencyKey": key,
-            "nftId": nft.id
-        })
-        await db.nfts.update_one({"id": nft.id}, {"$set": {
-            "collection_address": result.get("collectionAddress"),
-            "nft_item_address": result.get("nftItemAddress"),
-            "nft_index": result.get("nftIndex"),
-            "transaction_hash": result.get("transactionHash"),
-            "mint_status": "MINTED" if result.get("minted") else "PENDING"
-        }})
-    except Exception as exc:
-        await db.nfts.update_one({"id": nft.id}, {"$set": {"mint_status": "FAILED", "error": str(exc)}})
-        raise
-    return await db.nfts.find_one({"id": nft.id}, {"_id": 0})
+    if request.idempotency_key and request.idempotency_key != f"hotel:{request.booking_id}":
+        raise HTTPException(status_code=400, detail="Idempotency key does not match the booking")
+    return await mint_order_nft(request.booking_id, "HOTEL_BOOKING_NFT")
 
 
 @api_router.get("/nft/my-nfts")
@@ -1475,6 +2037,20 @@ async def startup_db():
         "email",
         unique=True
     )
+    await db.users.create_index(
+        "google_sub",
+        unique=True,
+        sparse=True,
+    )
+    await db.password_reset_tokens.create_index(
+        "token_hash",
+        unique=True,
+    )
+    await db.password_reset_tokens.create_index(
+        "expires_at",
+        expireAfterSeconds=0,
+    )
+    await db.carts.create_index("user_id")
 
     await db.orders.create_index(
         "user_id"

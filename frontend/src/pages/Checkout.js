@@ -6,6 +6,7 @@ import { useCart } from '../contexts/CartContext';
 import { useAuth } from '../contexts/AuthContext';
 
 import { useTonConnectUI } from '@tonconnect/ui-react';
+import { beginCell } from '@ton/core';
 
 import { ChevronDown } from 'lucide-react';
 import { toast } from 'sonner';
@@ -43,6 +44,19 @@ const coinInfo = (code) => {
   return null;
 };
 
+const tonAmountToNano = (amount) => {
+  const [whole, fraction = ''] = String(amount).split('.');
+  if (!/^\d+$/.test(whole) || !/^\d*$/.test(fraction)) {
+    throw new Error('NOWPayments returned an invalid TON amount');
+  }
+  if (fraction.length > 9 && /[1-9]/.test(fraction.slice(9))) {
+    throw new Error('NOWPayments returned an amount below TON precision');
+  }
+  const nano = BigInt(whole) * BigInt('1000000000')
+    + BigInt((fraction.slice(0, 9) + '000000000').slice(0, 9));
+  return nano.toString();
+};
+
 const inputCls =
   'w-full h-12 bg-black border-2 border-[#262626] rounded-none px-3 text-white outline-none focus:border-[#fcee0a]';
 const labelCls = 'block mb-2 text-sm uppercase tracking-wider text-white/70';
@@ -53,7 +67,7 @@ const tileCls = (on) =>
 
 const Checkout = () => {
 
-  const { cartItems, total, clearCart } = useCart();
+  const { cartItems, total } = useCart();
 
   const {
     user,
@@ -350,9 +364,8 @@ const Checkout = () => {
           return;
         }
 
-        // PRODUCTION MODE
         const cashfree = window.Cashfree({
-          mode: 'production'
+          mode: response.data.mode || 'production'
         });
 
         const checkoutOptions = {
@@ -430,12 +443,15 @@ const Checkout = () => {
           messages: [
             {
               address: paymentData.pay_address,
-
-              amount: String(
-                Math.floor(
-                  paymentData.pay_amount * 1000000000
-                )
-              )
+              amount: tonAmountToNano(paymentData.pay_amount),
+              ...(paymentData.payin_extra_id ? {
+                payload: beginCell()
+                  .storeUint(0, 32)
+                  .storeStringTail(String(paymentData.payin_extra_id))
+                  .endCell()
+                  .toBoc()
+                  .toString('base64')
+              } : {})
             }
           ]
         };
@@ -444,14 +460,10 @@ const Checkout = () => {
           transaction
         );
 
-        toast.success('TON Payment Sent');
-
-        if (!orderId) {
-          clearCart();
-        }
+        toast.success('TON payment submitted; waiting for network confirmation.');
 
         navigate(
-          `/payment-success?payment_id=${paymentData.payment_id}`
+          `/payment-success?order_id=${orderIdToProcess}`
         );
 
         return;
@@ -600,6 +612,22 @@ const Checkout = () => {
                 </div>
               )}
 
+              {paymentInfo.payin_extra_id && (
+                <div>
+                  <span className={labelCls}>Payment memo / tag</span>
+                  <p className="font-mono break-all text-[#00f0ff]">
+                    {paymentInfo.payin_extra_id}
+                  </p>
+                  <button
+                    type="button"
+                    className="cp-btn cp-btn-outline !py-2 !px-4 text-sm mt-2"
+                    onClick={() => copyText(paymentInfo.payin_extra_id, 'Memo / tag')}
+                  >
+                    Copy memo / tag
+                  </button>
+                </div>
+              )}
+
               {info && (
                 <p className="text-sm text-white/60">
                   Only send {info.label} on {info.network}. Funds sent on another network can be lost.
@@ -609,11 +637,22 @@ const Checkout = () => {
               <p className="text-sm text-white/50 font-mono">
                 Order total: ₹{paymentInfo.amount}
               </p>
+              <p className="text-sm text-white/50">
+                NOWPayments quotes the crypto amount from this INR total when the payment is created.
+              </p>
             </div>
 
             <button
               type="button"
               className="cp-btn w-full text-center mt-8 !py-4"
+              onClick={() => navigate(`/payment-success?order_id=${paymentInfo.order_id}`)}
+            >
+              I have paid — check status
+            </button>
+
+            <button
+              type="button"
+              className="cp-btn cp-btn-outline w-full text-center mt-3 !py-4"
               onClick={() => navigate('/dashboard')}
             >
               Go to Dashboard

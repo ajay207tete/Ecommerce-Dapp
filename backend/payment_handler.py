@@ -13,11 +13,18 @@ class CashfreePayment:
     def __init__(self):
         self.client_id = os.getenv("CASHFREE_CLIENT_ID")
         self.client_secret = os.getenv("CASHFREE_CLIENT_SECRET")
-        self.env = os.getenv("CASHFREE_ENV", "production")
+        self.env = os.getenv("CASHFREE_ENV", "production").lower()
+        if self.env not in ("production", "sandbox"):
+            raise ValueError("CASHFREE_ENV must be production or sandbox")
         self.base_url = "https://api.cashfree.com/pg" if self.env == "production" else "https://sandbox.cashfree.com/pg"
     
     async def create_order(self, order_data: Dict[str, Any]) -> Dict[str, Any]:
         """Create Cashfree order"""
+        if not self.client_id or not self.client_secret:
+            raise RuntimeError("Cashfree credentials are not configured")
+        backend_url = os.getenv("BACKEND_URL")
+        if not backend_url:
+            raise RuntimeError("BACKEND_URL is required for Cashfree callbacks")
         url = f"{self.base_url}/orders"
         
         headers = {
@@ -28,8 +35,8 @@ class CashfreePayment:
         }
         
         # Ensure customer phone is valid
-        customer_phone = order_data.get("customer_phone", "9999999999")
-        if not customer_phone or len(customer_phone) < 10:
+        customer_phone = str(order_data.get("customer_phone") or "9999999999")
+        if len(customer_phone) < 10:
             customer_phone = "9999999999"
         
         payload = {
@@ -42,36 +49,26 @@ class CashfreePayment:
                 "customer_phone": customer_phone
             },
             "order_meta": {
-                "return_url": f"{os.getenv('FRONTEND_URL', 'http://localhost:3000')}/payment-success?order_id={order_data['order_id']}"
+                "return_url": order_data.get(
+                    "return_url",
+                    f"{os.getenv('FRONTEND_URL', 'http://localhost:3000').rstrip('/')}"
+                    f"/payment-success?order_id={order_data['order_id']}"
+                )
             }
         }
         
-        # Add notify URL if webhook is configured
-        webhook_url = os.getenv('BACKEND_URL')
-        if webhook_url:
-            payload["order_meta"]["notify_url"] = f"{webhook_url}/api/webhooks/cashfree"
+        payload["order_meta"]["notify_url"] = f"{backend_url.rstrip('/')}/api/webhooks/cashfree"
         
         async with httpx.AsyncClient(timeout=30.0) as client:
-            try:
-                response = await client.post(url, json=payload, headers=headers)
-                
-                # Log response for debugging
-                print(f"Cashfree Response Status: {response.status_code}")
-                print(f"Cashfree Response: {response.text}")
-                
-                response.raise_for_status()
-                return response.json()
-            except httpx.HTTPStatusError as e:
-                error_detail = e.response.text
-                print(f"Cashfree Error: {error_detail}")
-                raise Exception(f"Cashfree API error: {error_detail}")
-            except Exception as e:
-                print(f"Cashfree Request Error: {str(e)}")
-                raise
+            response = await client.post(url, json=payload, headers=headers)
+            response.raise_for_status()
+            return response.json()
     
     async def get_order_status(self, order_id: str) -> Dict[str, Any]:
         """Get Cashfree order status"""
-        url = f"{self.base_url}/pg/orders/{order_id}"
+        if not self.client_id or not self.client_secret:
+            raise RuntimeError("Cashfree credentials are not configured")
+        url = f"{self.base_url}/orders/{order_id}"
         
         headers = {
             "x-client-id": self.client_id,
@@ -111,6 +108,11 @@ class NOWPaymentsHandler:
     
     async def create_payment(self, order_data: Dict[str, Any]) -> Dict[str, Any]:
         """Create NOWPayments crypto payment"""
+        if not self.api_key:
+            raise RuntimeError("NOWPayments API key is not configured")
+        backend_url = os.getenv("BACKEND_URL")
+        if not backend_url:
+            raise RuntimeError("BACKEND_URL is required for NOWPayments callbacks")
         url = f"{self.base_url}/payment"
         
         headers = {
@@ -119,14 +121,13 @@ class NOWPaymentsHandler:
         }
         
         payload = {
-            "price_amount": order_data["amount"],
-            "price_currency": "usd",
-            "pay_currency": order_data.get("pay_currency", "btc"),
+            "price_amount": float(order_data["amount"]),
+            "price_currency": order_data.get("price_currency", "inr").lower(),
+            "pay_currency": order_data["pay_currency"].lower(),
             "order_id": order_data["order_id"],
             "order_description": order_data.get("description", f"Order {order_data['order_id']}"),
-            "ipn_callback_url": f"{os.getenv('BACKEND_URL')}/api/webhooks/nowpayments"
+            "ipn_callback_url": f"{backend_url.rstrip('/')}/api/webhooks/nowpayments"
         }
-        
         async with httpx.AsyncClient(timeout=30.0) as client:
             response = await client.post(url, json=payload, headers=headers)
             response.raise_for_status()
@@ -134,6 +135,8 @@ class NOWPaymentsHandler:
     
     async def get_payment_status(self, payment_id: str) -> Dict[str, Any]:
         """Get NOWPayments payment status"""
+        if not self.api_key:
+            raise RuntimeError("NOWPayments API key is not configured")
         url = f"{self.base_url}/payment/{payment_id}"
         
         headers = {"x-api-key": self.api_key}

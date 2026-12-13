@@ -8,13 +8,20 @@ import { mnemonicToPrivateKey } from '@ton/crypto';
 
 // run scripts from the sbt/ folder
 const dir = path.join(process.cwd(), 'contracts');
+const contractFiles: Record<string, string> = {
+  nft_collection: 'nft-collection.fc',
+  nft_item: 'nft-item.fc',
+  sbt_collection: 'sbt_collection.fc',
+  sbt_item: 'sbt_item.fc',
+};
 
 export async function compile(name: string): Promise<Cell> {
+  const file = contractFiles[name] || `${name}.fc`;
   const result = await compileFunc({
-    targets: [`${name}.fc`],
+    targets: [file],
     sources: {
       'stdlib.fc': fs.readFileSync(path.join(dir, 'stdlib.fc'), 'utf8'),
-      [`${name}.fc`]: fs.readFileSync(path.join(dir, `${name}.fc`), 'utf8'),
+      [file]: fs.readFileSync(path.join(dir, file), 'utf8'),
     },
   });
   if (result.status === 'error') throw new Error(result.message);
@@ -22,25 +29,40 @@ export async function compile(name: string): Promise<Cell> {
 }
 
 export function getClient() {
+  const network = (process.env.TON_NETWORK || 'testnet').toLowerCase();
+  if (network !== 'testnet' && network !== 'mainnet') {
+    throw new Error('TON_NETWORK must be testnet or mainnet');
+  }
+  const endpoint = process.env.TON_ENDPOINT || (
+    network === 'mainnet'
+      ? 'https://toncenter.com/api/v2/jsonRPC'
+      : 'https://testnet.toncenter.com/api/v2/jsonRPC'
+  );
   return new TonClient({
-    endpoint: process.env.TON_ENDPOINT as string,
+    endpoint,
     apiKey: process.env.TON_API_KEY || undefined,
   });
 }
 
 export async function getMinter() {
-  const key = await mnemonicToPrivateKey((process.env.MINTER_MNEMONIC as string).trim().split(/\s+/));
+  const mnemonic = process.env.MINTER_MNEMONIC;
+  if (!mnemonic) throw new Error('MINTER_MNEMONIC is not configured');
+  const words = mnemonic.trim().split(/\s+/);
+  if (words.length !== 24) throw new Error('MINTER_MNEMONIC must contain 24 words');
+  const key = await mnemonicToPrivateKey(words);
   const wallet = WalletContractV4.create({ workchain: 0, publicKey: key.publicKey });
   return { wallet, key };
 }
 
 // SBT collection storage: owner, next_item_index, content ref, item code ref
 export function collectionData(owner: Address, itemCode: Cell): Cell {
+  const collectionMetadataUrl = process.env.SBT_COLLECTION_JSON_URL;
+  if (!collectionMetadataUrl) throw new Error('SBT_COLLECTION_JSON_URL is required');
   const collectionContent = beginCell()
     .storeUint(1, 8) // off-chain
-    .storeStringTail('https://www.thruster.in/sbt/collection.json')
+    .storeStringTail(collectionMetadataUrl)
     .endCell();
-  const commonContent = beginCell().storeStringTail('https://www.thruster.in/sbt/').endCell();
+  const commonContent = beginCell().storeStringTail('').endCell();
   const content = beginCell().storeRef(collectionContent).storeRef(commonContent).endCell();
   return beginCell()
     .storeAddress(owner)
@@ -52,13 +74,15 @@ export function collectionData(owner: Address, itemCode: Cell): Cell {
 
 // Order NFT collection storage: owner, next_item_index, content, item code, royalty
 export function orderCollectionData(owner: Address, itemCode: Cell): Cell {
+  const collectionMetadataUrl = process.env.ORDER_COLLECTION_JSON_URL;
+  if (!collectionMetadataUrl) throw new Error('ORDER_COLLECTION_JSON_URL is required');
   const collectionContent = beginCell()
     .storeUint(1, 8) // off-chain
-    .storeStringTail(process.env.ORDER_COLLECTION_JSON_URL || 'https://www.thruster.in/nft/collection.json')
+    .storeStringTail(collectionMetadataUrl)
     .endCell();
-  // each NFT's file name is added to this base address, e.g. <base>ORDERID.json
+  // Individual item metadata stores a complete ipfs:// or https:// URI.
   const commonContent = beginCell()
-    .storeStringTail(process.env.ORDER_META_BASE_URL || 'https://www.thruster.in/api/nft-meta/')
+    .storeStringTail('')
     .endCell();
   const content = beginCell().storeRef(collectionContent).storeRef(commonContent).endCell();
   // royalty: factor / base = 0 / 1000 = 0%. Change the first number to set a royalty (50 = 5%).

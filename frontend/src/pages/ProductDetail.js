@@ -39,15 +39,15 @@ const ProductDetail = () => {
     }
   };
 
-  const handleAddToCart = () => {
-    addToCart({
+  const handleAddToCart = async () => {
+    const added = await addToCart({
       item_id: product.id,
       item_type: 'product',
       name: product.name,
       price: product.price,
       quantity: quantity
     });
-    toast.success(`${product.name} added to cart!`);
+    if (added) toast.success(`${product.name} added to cart!`);
   };
 
   const nextImage = () => {

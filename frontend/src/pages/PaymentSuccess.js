@@ -13,7 +13,7 @@ const errText = (error, fallback) => {
 };
 
 export default function PaymentSuccess() {
-  // state: "loading" | "success" | "error"
+  // state: "loading" | "success" | "pending" | "error"
   const [state, setState] = useState("loading");
   const [message, setMessage] = useState("Verifying payment...");
 
@@ -64,28 +64,36 @@ export default function PaymentSuccess() {
           }
         }
 
-        // VERIFY PAYMENT
-        const response = await axios.post(
-          `${API}/payments/verify?order_id=${orderId}`,
-          {},
-          { headers }
-        );
-
-        if (response.data.success) {
-
-          setState("success");
-          setMessage("Payment Successful!");
-
-          // OPTIONAL SMALL DELAY
-          setTimeout(() => {
-            window.location.href = "/dashboard";
-          }, 2500);
-
-        } else {
-
-          fail("Payment verification failed");
-
+        for (let attempt = 0; attempt < 20; attempt += 1) {
+          try {
+            const query = new URLSearchParams({ order_id: orderId });
+            const response = await axios.post(
+              `${API}/payments/verify?${query.toString()}`,
+              {},
+              { headers }
+            );
+            if (response.data.success) {
+              setState("success");
+              setMessage("Payment Successful!");
+              setTimeout(() => {
+                window.location.href = "/dashboard";
+              }, 2500);
+              return;
+            }
+            fail("Payment verification failed");
+            return;
+          } catch (error) {
+            if (error?.response?.status !== 409 && error?.response?.status !== 502) {
+              throw error;
+            }
+            setMessage("Payment submitted. Waiting for provider confirmation...");
+            if (attempt < 19) {
+              await new Promise((resolve) => setTimeout(resolve, 3000));
+            }
+          }
         }
+        setState("pending");
+        setMessage("Payment is still processing. Do not send it again; check your orders shortly.");
 
       } catch (error) {
 
@@ -115,7 +123,7 @@ export default function PaymentSuccess() {
           className="cut mx-auto mb-6 h-24 w-24 grid place-items-center border-4"
           style={{ borderColor: accent, color: accent }}
         >
-          {state === "loading" && <Loader2 className="h-12 w-12 animate-spin" />}
+          {(state === "loading" || state === "pending") && <Loader2 className="h-12 w-12 animate-spin" />}
           {state === "success" && <Check className="h-14 w-14" />}
           {state === "error" && <X className="h-14 w-14" />}
         </div>
@@ -123,7 +131,7 @@ export default function PaymentSuccess() {
         <p className="font-mono text-sm text-white/50 mb-2">Payment status</p>
 
         <h1 className="text-4xl font-bold mb-4" style={{ color: accent }}>
-          {state === "success" ? "Confirmed" : state === "error" ? "Problem" : "Checking"}
+          {state === "success" ? "Confirmed" : state === "error" ? "Problem" : state === "pending" ? "Processing" : "Checking"}
         </h1>
 
         <p className="text-xl text-white/80 mb-2">

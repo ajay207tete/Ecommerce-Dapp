@@ -3,6 +3,7 @@ import { useNavigate, Link } from 'react-router-dom';
 import { useTonAddress } from '@tonconnect/ui-react';
 import { useAuth } from '../contexts/AuthContext';
 import { toast } from 'sonner';
+import GoogleSignInButton from '../components/GoogleSignInButton';
 
 const inputCls =
   'w-full h-12 bg-black border-2 border-[#262626] rounded-none px-3 text-white placeholder:text-white/30 outline-none focus:border-[#fcee0a]';
@@ -83,6 +84,7 @@ const Register = () => {
               id="password"
               type="password"
               autoComplete="new-password"
+              maxLength={72}
               placeholder="••••••••"
               value={password}
               onChange={(e) => setPassword(e.target.value)}
@@ -98,6 +100,7 @@ const Register = () => {
               id="confirmPassword"
               type="password"
               autoComplete="new-password"
+              maxLength={72}
               placeholder="••••••••"
               value={confirmPassword}
               onChange={(e) => setConfirmPassword(e.target.value)}
@@ -116,6 +119,15 @@ const Register = () => {
             {loading ? 'Creating account...' : 'Create Account'}
           </button>
         </form>
+
+        {process.env.REACT_APP_GOOGLE_CLIENT_ID && (
+          <div className="mt-5 border-t border-[#262626] pt-5">
+            <p className="text-center text-xs uppercase tracking-wider text-white/50 mb-4">
+              Or continue with
+            </p>
+            <GoogleSignInButton />
+          </div>
+        )}
 
         <div className="mt-6 text-center">
           <p className="text-sm text-white/60">

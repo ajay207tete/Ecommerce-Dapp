@@ -31,15 +31,15 @@ const Products = () => {
     }
   };
 
-  const handleAddToCart = (product) => {
-    addToCart({
+  const handleAddToCart = async (product) => {
+    const added = await addToCart({
       item_id: product.id,
       item_type: 'product',
       name: product.name,
       price: product.price,
       quantity: 1
     });
-    toast.success(`${product.name} added to cart!`);
+    if (added) toast.success(`${product.name} added to cart!`);
   };
 
   if (loading) {

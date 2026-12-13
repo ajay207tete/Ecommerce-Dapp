@@ -17,9 +17,8 @@ export class SbtCollection implements Contract {
     const data = beginCell()
       .storeAddress(config.owner)
       .storeUint(0, 64)
-      .storeDict(null)
-      .storeRef(config.sbt_item_code)
       .storeRef(config.collection_content)
+      .storeRef(config.sbt_item_code)
       .endCell();
     return new SbtCollection(contractAddress(workchain, { code, data }));
   }
@@ -32,8 +31,10 @@ export class SbtCollection implements Contract {
     await provider.internal(via, {
       value,
       body: beginCell()
-        .storeUint(0x73746d69, 32)
+        .storeUint(1, 32)
+        .storeUint(0, 64)
         .storeAddress(to)
+        .storeCoins(50000000n)
         .storeRef(content)
         .endCell()
     });
