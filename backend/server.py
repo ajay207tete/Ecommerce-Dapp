@@ -14,6 +14,12 @@ import jwt
 import bcrypt
 import json
 import resend
+import base64
+import hashlib
+import hmac
+import httpx
+from payment_handler import CashfreePayment, NOWPaymentsHandler
+from nft_security import verify_ton_proof
 
 # =========================
 # LOAD ENV
@@ -72,6 +78,9 @@ class User(BaseModel):
     id: str = Field(default_factory=lambda: str(uuid.uuid4()))
     email: EmailStr
     wallet_address: Optional[str] = None
+    wallet_verified: bool = False
+    genesis_sbt_minted: bool = False
+    genesis_sbt_address: Optional[str] = None
     role: str = "user"
     created_at: datetime = Field(default_factory=lambda: datetime.now(timezone.utc))
 
@@ -182,12 +191,35 @@ class NFT(BaseModel):
     model_config = ConfigDict(extra="ignore")
 
     id: str = Field(default_factory=lambda: str(uuid.uuid4()))
-    collection_id: str
-    owner_address: str
-    metadata: Dict[str, Any]
-    status: str = "pending"
+    nft_id: str = Field(default_factory=lambda: str(uuid.uuid4()))
+    nft_type: str
+    nft_index: Optional[int] = None
+    owner_wallet: str
+    collection_address: Optional[str] = None
+    nft_item_address: Optional[str] = None
+    metadata_uri: Optional[str] = None
+    metadata: Dict[str, Any] = {}
+    mint_status: str = "PENDING"
+    order_id: Optional[str] = None
+    booking_id: Optional[str] = None
+    idempotency_key: Optional[str] = None
     tx_hash: Optional[str] = None
     minted_at: datetime = Field(default_factory=lambda: datetime.now(timezone.utc))
+
+
+class WalletVerify(BaseModel):
+    wallet_address: str
+    proof: Dict[str, Any]
+
+
+class MintProductRequest(BaseModel):
+    order_id: str
+    idempotency_key: Optional[str] = None
+
+
+class MintHotelRequest(BaseModel):
+    booking_id: str
+    idempotency_key: Optional[str] = None
 
 
 class SocialTask(BaseModel):
@@ -249,6 +281,36 @@ def create_access_token(data: dict) -> str:
         JWT_SECRET,
         algorithm=JWT_ALGORITHM
     )
+
+
+async def pin_json_metadata(metadata: Dict[str, Any]) -> str:
+    pinata_jwt = os.getenv("PINATA_JWT")
+    if not pinata_jwt:
+        raise HTTPException(status_code=503, detail="IPFS is not configured")
+    async with httpx.AsyncClient(timeout=30.0) as client:
+        response = await client.post(
+            "https://api.pinata.cloud/pinning/pinJSONToIPFS",
+            headers={"Authorization": f"Bearer {pinata_jwt}", "Content-Type": "application/json"},
+            json={"pinataContent": metadata, "pinataMetadata": {"name": f"thruster-{uuid.uuid4()}"}}
+        )
+        response.raise_for_status()
+        cid = response.json()["IpfsHash"]
+        return f"ipfs://{cid}"
+
+
+async def submit_mint_job(payload: Dict[str, Any]) -> Dict[str, Any]:
+    minter_url = os.getenv("NFT_MINTER_URL")
+    minter_token = os.getenv("NFT_MINTER_TOKEN")
+    if not minter_url or not minter_token:
+        raise HTTPException(status_code=503, detail="NFT minting service is not configured")
+    async with httpx.AsyncClient(timeout=30.0) as client:
+        response = await client.post(
+            f"{minter_url.rstrip('/')}/mint",
+            headers={"Authorization": f"Bearer {minter_token}", "Content-Type": "application/json"},
+            json=payload
+        )
+        response.raise_for_status()
+        return response.json()
 
 
 # =========================
@@ -1002,7 +1064,27 @@ async def verify_payment(
             detail="Payment not found"
         )
 
-    # MARK PAYMENT SUCCESS
+    if order.get("user_id") != current_user.id:
+        raise HTTPException(status_code=403, detail="Payment does not belong to this user")
+
+    provider_status = None
+    try:
+        if payment.get("method") == "cashfree":
+            provider_status = (await CashfreePayment().get_order_status(order_id)).get("order_status")
+        elif payment.get("method") == "nowpayments":
+            provider_status = (await NOWPaymentsHandler().get_payment_status(
+                payment.get("payment_provider_id")
+            )).get("payment_status")
+    except Exception as exc:
+        logger.error("Payment provider verification failed: %s", exc)
+        raise HTTPException(status_code=502, detail="Payment provider could not verify status")
+
+    confirmed = provider_status in ("PAID", "SUCCESS", "finished", "confirmed")
+    if not confirmed:
+        await db.payments.update_one({"id": payment["id"]}, {"$set": {"status": provider_status or "pending"}})
+        raise HTTPException(status_code=409, detail="Payment is not confirmed")
+
+    # Mark success only after provider confirmation
     await db.payments.update_one(
         {"id": payment["id"]},
         {
@@ -1036,20 +1118,272 @@ async def verify_payment(
 # NFTS
 # =========================
 
-@api_router.get("/nfts")
-async def get_nfts(
+@api_router.post("/nft/verify-wallet")
+async def verify_wallet(
+    request: WalletVerify,
     current_user: User = Depends(get_current_user)
 ):
+    if not verify_ton_proof(request.wallet_address, request.proof):
+        raise HTTPException(status_code=401, detail="Invalid TON wallet proof")
+    await db.users.update_one(
+        {"id": current_user.id},
+        {"$set": {"wallet_address": request.wallet_address, "wallet_verified": True}}
+    )
+    return {"success": True, "wallet_address": request.wallet_address, "wallet_verified": True}
 
-    nfts = await db.nfts.find(
-        {
-            "owner_address":
-            current_user.wallet_address
-        },
+
+@api_router.post("/nft/mint-genesis")
+async def mint_genesis(current_user: User = Depends(get_current_user)):
+    user = await db.users.find_one({"id": current_user.id}, {"_id": 0})
+    if not user or not user.get("wallet_verified") or not user.get("wallet_address"):
+        raise HTTPException(status_code=400, detail="Wallet has not been verified")
+
+    existing = await db.nfts.find_one(
+        {"nft_type": "GENESIS_SBT", "owner_wallet": user["wallet_address"]}
+    )
+    if existing and existing.get("mint_status") in ("MINTED", "PENDING", "PROCESSING"):
+        return existing
+
+    nft = NFT(
+        id=existing["id"] if existing else str(uuid.uuid4()),
+        nft_type="GENESIS_SBT",
+        owner_wallet=user["wallet_address"],
+        mint_status="PENDING",
+        idempotency_key=f"genesis:{user['wallet_address']}",
+        metadata={
+            "name": "Thruster Genesis SBT",
+            "description": "Soulbound Genesis membership for a verified Thruster user.",
+            "attributes": [
+                {"trait_type": "Brand", "value": "Thruster"},
+                {"trait_type": "Genesis", "value": "Membership"},
+                {"trait_type": "NFT Type", "value": "Soulbound"}
+            ]
+        }
+    )
+    nft.metadata_uri = await pin_json_metadata(nft.metadata)
+    doc = nft.model_dump()
+    doc["created_at"] = datetime.now(timezone.utc)
+    doc["mint_status"] = "PENDING"
+    await db.nfts.update_one(
+        {"nft_type": "GENESIS_SBT", "owner_wallet": user["wallet_address"]},
+        {"$setOnInsert": doc},
+        upsert=True
+    )
+    stored = await db.nfts.find_one({"nft_type": "GENESIS_SBT", "owner_wallet": user["wallet_address"]}, {"_id": 0})
+    await db.nfts.update_one({"id": stored["id"]}, {"$set": {"mint_status": "PROCESSING"}})
+    try:
+        result = await submit_mint_job({
+            "kind": "GENESIS_SBT",
+            "ownerWallet": user["wallet_address"],
+            "metadataUri": nft.metadata_uri,
+            "idempotencyKey": nft.idempotency_key,
+            "nftId": nft.id
+        })
+        await db.nfts.update_one({"id": nft.id}, {"$set": {
+            "collection_address": result.get("collectionAddress"),
+            "nft_item_address": result.get("nftItemAddress"),
+            "nft_index": result.get("nftIndex"),
+            "transaction_hash": result.get("transactionHash"),
+            "mint_status": "MINTED" if result.get("minted") else "PENDING"
+        }})
+        await db.users.update_one({"id": current_user.id}, {"$set": {
+            "genesis_sbt_minted": True,
+            "genesis_sbt_address": result.get("nftItemAddress")
+        }})
+    except Exception as exc:
+        await db.nfts.update_one({"id": nft.id}, {"$set": {"mint_status": "FAILED", "error": str(exc)}})
+        logger.error("Genesis mint failed: %s", exc)
+        raise
+    return await db.nfts.find_one({"id": nft.id}, {"_id": 0})
+
+
+@api_router.post("/nft/mint-product")
+async def mint_product(
+    request: MintProductRequest,
+    current_user: User = Depends(get_current_user)
+):
+    key = request.idempotency_key or f"product:{request.order_id}"
+    existing = await db.nfts.find_one({"idempotency_key": key}, {"_id": 0})
+    if existing and existing.get("mint_status") in ("MINTED", "PENDING", "PROCESSING"):
+        return existing
+
+    order = await db.orders.find_one({"id": request.order_id}, {"_id": 0})
+    payment = await db.payments.find_one({"order_id": request.order_id}, {"_id": 0})
+    if not order or order.get("user_id") != current_user.id:
+        raise HTTPException(status_code=404, detail="Order not found")
+    if not payment or payment.get("status") not in ("completed", "finished", "confirmed"):
+        raise HTTPException(status_code=409, detail="Payment is not confirmed")
+    if not current_user.wallet_address:
+        raise HTTPException(status_code=400, detail="Wallet is not connected")
+
+    nft = NFT(
+        id=existing["id"] if existing else str(uuid.uuid4()),
+        nft_type="PRODUCT_NFT",
+        owner_wallet=current_user.wallet_address,
+        mint_status="PENDING",
+        order_id=request.order_id,
+        idempotency_key=key,
+        metadata={
+            "name": "Thruster Product NFT",
+            "description": "Authentic digital ownership certificate for a Thruster purchase.",
+            "attributes": [
+                {"trait_type": "Product", "value": order["items"][0]["name"] if order["items"] else "Thruster Product"},
+                {"trait_type": "Brand", "value": "Thruster"},
+                {"trait_type": "Order ID", "value": request.order_id},
+                {"trait_type": "NFT Type", "value": "Transferable"}
+            ]
+        }
+    )
+    nft.metadata_uri = await pin_json_metadata(nft.metadata)
+    doc = nft.model_dump()
+    doc["created_at"] = datetime.now(timezone.utc)
+    await db.nfts.update_one(
+        {"idempotency_key": key},
+        {"$setOnInsert": doc, "$set": {"mint_status": "PENDING"}},
+        upsert=True
+    )
+    await db.nfts.update_one({"id": nft.id}, {"$set": {"mint_status": "PROCESSING"}})
+    try:
+        result = await submit_mint_job({
+            "kind": "PRODUCT_NFT",
+            "ownerWallet": current_user.wallet_address,
+            "metadataUri": nft.metadata_uri,
+            "idempotencyKey": key,
+            "nftId": nft.id
+        })
+        await db.nfts.update_one({"id": nft.id}, {"$set": {
+            "collection_address": result.get("collectionAddress"),
+            "nft_item_address": result.get("nftItemAddress"),
+            "nft_index": result.get("nftIndex"),
+            "transaction_hash": result.get("transactionHash"),
+            "mint_status": "MINTED" if result.get("minted") else "PENDING"
+        }})
+    except Exception as exc:
+        await db.nfts.update_one({"id": nft.id}, {"$set": {"mint_status": "FAILED", "error": str(exc)}})
+        raise
+    return await db.nfts.find_one({"id": nft.id}, {"_id": 0})
+
+
+@api_router.post("/nft/mint-hotel")
+async def mint_hotel(
+    request: MintHotelRequest,
+    current_user: User = Depends(get_current_user)
+):
+    key = request.idempotency_key or f"hotel:{request.booking_id}"
+    existing = await db.nfts.find_one({"idempotency_key": key}, {"_id": 0})
+    if existing and existing.get("mint_status") in ("MINTED", "PENDING", "PROCESSING"):
+        return existing
+
+    order = await db.orders.find_one({"id": request.booking_id}, {"_id": 0})
+    payment = await db.payments.find_one({"order_id": request.booking_id}, {"_id": 0})
+    if not order or order.get("user_id") != current_user.id:
+        raise HTTPException(status_code=404, detail="Booking not found")
+    if not payment or payment.get("status") not in ("completed", "finished", "confirmed"):
+        raise HTTPException(status_code=409, detail="Booking payment is not confirmed")
+    if order.get("status") != "completed":
+        raise HTTPException(status_code=409, detail="Booking is not confirmed")
+
+    details = order.get("booking_details", {})
+    nft = NFT(
+        id=existing["id"] if existing else str(uuid.uuid4()),
+        nft_type="HOTEL_BOOKING_NFT",
+        owner_wallet=current_user.wallet_address,
+        mint_status="PENDING",
+        booking_id=request.booking_id,
+        idempotency_key=key,
+        metadata={
+            "name": "Thruster Hotel Booking NFT",
+            "description": "Digital booking ownership certificate issued by Thruster.",
+            "attributes": [
+                {"trait_type": "Hotel", "value": details.get("hotel_name", "")},
+                {"trait_type": "Booking ID", "value": request.booking_id},
+                {"trait_type": "Check In", "value": details.get("check_in", "")},
+                {"trait_type": "Check Out", "value": details.get("check_out", "")},
+                {"trait_type": "Booking Status", "value": "Confirmed"},
+                {"trait_type": "NFT Type", "value": "Transferable"}
+            ]
+        }
+    )
+    nft.metadata_uri = await pin_json_metadata(nft.metadata)
+    doc = nft.model_dump()
+    doc["created_at"] = datetime.now(timezone.utc)
+    await db.nfts.update_one(
+        {"idempotency_key": key},
+        {"$setOnInsert": doc, "$set": {"mint_status": "PENDING"}},
+        upsert=True
+    )
+    await db.nfts.update_one({"id": nft.id}, {"$set": {"mint_status": "PROCESSING"}})
+    try:
+        result = await submit_mint_job({
+            "kind": "HOTEL_BOOKING_NFT",
+            "ownerWallet": current_user.wallet_address,
+            "metadataUri": nft.metadata_uri,
+            "idempotencyKey": key,
+            "nftId": nft.id
+        })
+        await db.nfts.update_one({"id": nft.id}, {"$set": {
+            "collection_address": result.get("collectionAddress"),
+            "nft_item_address": result.get("nftItemAddress"),
+            "nft_index": result.get("nftIndex"),
+            "transaction_hash": result.get("transactionHash"),
+            "mint_status": "MINTED" if result.get("minted") else "PENDING"
+        }})
+    except Exception as exc:
+        await db.nfts.update_one({"id": nft.id}, {"$set": {"mint_status": "FAILED", "error": str(exc)}})
+        raise
+    return await db.nfts.find_one({"id": nft.id}, {"_id": 0})
+
+
+@api_router.get("/nft/my-nfts")
+@api_router.get("/nfts")
+async def get_nfts(current_user: User = Depends(get_current_user)):
+    return await db.nfts.find(
+        {"owner_wallet": current_user.wallet_address},
         {"_id": 0}
     ).to_list(100)
 
-    return nfts
+
+@api_router.get("/nft/{nft_id}")
+async def get_nft(nft_id: str, current_user: User = Depends(get_current_user)):
+    nft = await db.nfts.find_one({"id": nft_id}, {"_id": 0})
+    if not nft or nft.get("owner_wallet") != current_user.wallet_address:
+        raise HTTPException(status_code=404, detail="NFT not found")
+    return nft
+
+
+@api_router.get("/nft/verify/{nft_address}")
+async def verify_nft(nft_address: str, current_user: User = Depends(get_current_user)):
+    nft = await db.nfts.find_one({"nft_item_address": nft_address}, {"_id": 0})
+    return {
+        "verified": bool(nft),
+        "nft": nft if nft else None,
+        "soulbound": nft.get("nft_type") == "GENESIS_SBT" if nft else False
+    }
+
+
+@api_router.post("/nft/webhook")
+async def nft_webhook(request: Request):
+    raw = await request.body()
+    signature = request.headers.get("x-thruster-signature", "")
+    secret = os.getenv("NFT_WEBHOOK_SECRET")
+    if not secret:
+        raise HTTPException(status_code=503, detail="Webhook secret is not configured")
+    expected = hmac.new(secret.encode(), raw, hashlib.sha256).hexdigest()
+    if not hmac.compare_digest(expected, signature):
+        raise HTTPException(status_code=401, detail="Invalid NFT webhook signature")
+    payload = json.loads(raw)
+    nft_id = payload.get("nftId")
+    if not nft_id:
+        raise HTTPException(status_code=400, detail="nftId is required")
+    update = {
+        "mint_status": payload.get("mintStatus", "FAILED").upper(),
+        "nft_item_address": payload.get("nftItemAddress"),
+        "nft_index": payload.get("nftIndex"),
+        "transaction_hash": payload.get("transactionHash"),
+        "collection_address": payload.get("collectionAddress")
+    }
+    await db.nfts.update_one({"id": nft_id}, {"$set": {k: v for k, v in update.items() if v is not None}})
+    return {"success": True}
 
 
 # =========================
@@ -1152,6 +1486,19 @@ async def startup_db():
 
     await db.nfts.create_index(
         "owner_address"
+    )
+    await db.nfts.create_index(
+        "owner_wallet"
+    )
+    await db.nfts.create_index(
+        "idempotency_key",
+        unique=True,
+        sparse=True
+    )
+    await db.nfts.create_index(
+        [("nft_type", 1), ("owner_wallet", 1)],
+        unique=True,
+        partialFilterExpression={"nft_type": "GENESIS_SBT"}
     )
 
     logger.info("Database indexes created")

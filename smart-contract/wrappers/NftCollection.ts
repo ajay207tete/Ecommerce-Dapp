@@ -28,7 +28,6 @@ export class NftCollection implements Contract {
   async sendDeploy(provider: ContractProvider, via: Sender, value = 300000000n) {
     await provider.internal(via, {
       value,
-      deploy: true,
       body: beginCell().endCell()
     });
   }

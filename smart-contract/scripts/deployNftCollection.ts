@@ -2,6 +2,8 @@
 import { getTonClient, getSender } from '../utils/helpers';
 import { Cell, toNano, beginCell } from '@ton/core';
 import { NftCollection, NftCollectionConfig } from '../wrappers/NftCollection';
+import { readFileSync } from 'node:fs';
+import path from 'node:path';
 
 async function main() {
   const collMetadataUrl =
@@ -11,9 +13,13 @@ async function main() {
   const client = await getTonClient();
   const { wallet, sender } = await getSender();
 
-  // ✅ REPLACE AFTER BUILD
-  const nftItemCode = Cell.fromBase64('PASTE_ITEM_CODE');
-  const nftCollectionCode = Cell.fromBase64('PASTE_COLLECTION_CODE');
+  const build = JSON.parse(readFileSync(path.join(process.cwd(), 'build', 'contracts.json'), 'utf8'));
+  const nftItemCode = process.env.NFT_ITEM_CODE
+    ? Cell.fromBase64(process.env.NFT_ITEM_CODE)
+    : Cell.fromBase64(build.nftItem);
+  const nftCollectionCode = process.env.NFT_COLLECTION_CODE
+    ? Cell.fromBase64(process.env.NFT_COLLECTION_CODE)
+    : Cell.fromBase64(build.nftCollection);
 
   const collectionContent = beginCell()
     .storeUint(0, 8)
@@ -26,13 +32,12 @@ async function main() {
     collection_content: collectionContent
   };
 
-  const collection = NftCollection.createFromConfig(
+  const collection = client.open(NftCollection.createFromConfig(
     config,
     nftCollectionCode
-  );
+  ));
 
   await collection.sendDeploy(
-    client.provider,
     sender,
     toNano('0.3')
   );

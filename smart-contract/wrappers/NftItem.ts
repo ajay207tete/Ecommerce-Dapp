@@ -31,14 +31,10 @@ export class NftItem implements Contract {
 
   async getNftData(provider: ContractProvider) {
     const res = await provider.get('get_nft_data', []);
-    const slice = res.stack.readCell().beginParse();
-
-    slice.loadDict(); // skip dict
-    const content = slice.loadRef();
-    const id = slice.loadUintBig(64);
-    const collection = slice.loadAddress();
-    const owner = slice.loadAddress();
-
+    const owner = res.stack.readAddress();
+    const collection = res.stack.readAddress();
+    const id = res.stack.readBigNumber();
+    const content = res.stack.readCell();
     return { id, collection, owner, content };
   }
 }

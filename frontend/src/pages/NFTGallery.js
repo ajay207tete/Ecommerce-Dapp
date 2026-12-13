@@ -33,7 +33,7 @@ const NFTGallery = () => {
 
   const fetchNFTs = async () => {
     try {
-      const response = await axios.get(`${API}/nfts`, {
+      const response = await axios.get(`${API}/nft/my-nfts`, {
         headers: { Authorization: `Bearer ${token}` }
       });
       setNfts(response.data || []);
@@ -43,6 +43,37 @@ const NFTGallery = () => {
       setLoading(false);
     }
   };
+
+  const claimGenesis = async () => {
+    try {
+      await axios.post(
+        `${API}/nft/mint-genesis`,
+        {},
+        { headers: { Authorization: `Bearer ${token}` } }
+      );
+      await fetchNFTs();
+    } catch (error) {
+      console.error('Genesis claim failed:', error);
+    }
+  };
+
+  const categories = [
+    {
+      name: 'Genesis SBT',
+      types: ['GENESIS_SBT', 'genesis_sbt'],
+      transferable: false
+    },
+    {
+      name: 'Shopping NFTs',
+      types: ['PRODUCT_NFT', 'purchase', 'product'],
+      transferable: true
+    },
+    {
+      name: 'Hotel Booking NFTs',
+      types: ['HOTEL_BOOKING_NFT', 'hotel_booking'],
+      transferable: true
+    }
+  ];
 
   if (loading) {
     return (
@@ -71,6 +102,15 @@ const NFTGallery = () => {
               {walletAddress.slice(0, 8)}...{walletAddress.slice(-6)}
             </p>
           )}
+          {walletAddress && (
+            <button
+              type="button"
+              onClick={claimGenesis}
+              className="mt-4 px-4 py-2 bg-[#fcee0a] text-black font-mono text-sm font-bold"
+            >
+              Claim Genesis SBT
+            </button>
+          )}
         </div>
 
         {!walletAddress ? (
@@ -88,7 +128,10 @@ const NFTGallery = () => {
         ) : (
           <div className="grid sm:grid-cols-2 md:grid-cols-3 lg:grid-cols-4 gap-6">
             {nfts.map((nft) => {
-              const isHotel = nft.nft_type === 'hotel_booking';
+              const isHotel = nft.nft_type === 'HOTEL_BOOKING_NFT' || nft.nft_type === 'hotel_booking';
+              const isGenesis = nft.nft_type === 'GENESIS_SBT' || nft.nft_type === 'genesis_sbt';
+              const typeLabel = isGenesis ? 'GENESIS SBT' : isHotel ? 'HOTEL' : 'PRODUCT';
+              const transferLabel = isGenesis ? 'Soulbound - Non Transferable' : 'Transferable';
               return (
                 <div
                   key={nft.id}
@@ -113,10 +156,10 @@ const NFTGallery = () => {
                     <div className="absolute top-3 right-3">
                       <span
                         className={`text-xs px-3 py-1 font-mono font-bold ${
-                          isHotel ? 'bg-[#00f0ff] text-black' : 'bg-[#fcee0a] text-black'
+                          isGenesis ? 'bg-white text-black' : isHotel ? 'bg-[#00f0ff] text-black' : 'bg-[#fcee0a] text-black'
                         }`}
                       >
-                        {isHotel ? 'HOTEL' : 'PRODUCT'}
+                        {typeLabel}
                       </span>
                     </div>
                   </div>
@@ -182,9 +225,15 @@ const NFTGallery = () => {
                     )}
 
                     <div className="mt-3 pt-3 border-t border-[#1b3b57]">
+                      <p className="text-xs text-white/60 mb-2">{transferLabel}</p>
+                      {nft.nft_item_address && (
+                        <p className="text-[10px] text-[#00f0ff] font-mono break-all mb-2">
+                          {nft.nft_item_address}
+                        </p>
+                      )}
                       <div className="flex items-center justify-between">
                         <div className="text-xs text-[#00f0ff] font-mono">
-                          {nft.status === 'minted' ? 'Minted' : 'Pending'}
+                          {nft.mint_status || nft.status || 'PENDING'}
                         </div>
                         {nft.minted_at && (
                           <div className="text-xs text-white/40 font-mono">

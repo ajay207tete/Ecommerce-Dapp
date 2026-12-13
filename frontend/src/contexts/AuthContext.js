@@ -72,6 +72,27 @@ export const AuthProvider = ({ children }) => {
         { wallet_address: address },
         { headers: { Authorization: `Bearer ${token}` } }
       );
+      const tonProof = wallet?.connectItems?.tonProof;
+      if (tonProof) {
+        await axios.post(
+          `${API}/nft/verify-wallet`,
+          {
+            wallet_address: address,
+            proof: {
+              ...tonProof,
+              public_key: wallet.account?.publicKey
+            }
+          },
+          { headers: { Authorization: `Bearer ${token}` } }
+        );
+        await axios.post(
+          `${API}/nft/mint-genesis`,
+          {},
+          { headers: { Authorization: `Bearer ${token}` } }
+        ).catch(error => {
+          console.error('Genesis mint could not be submitted:', error.response?.data || error);
+        });
+      }
       setUser(prev => ({ ...prev, wallet_address: address }));
       toast.success('Wallet linked to your account!');
     } catch (error) {
